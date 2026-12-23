@@ -114,6 +114,97 @@ async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, cha
   return db.get('SELECT * FROM threads WHERE id = ?', info.lastInsertRowid);
 }
 
+async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20) {
+  const [totalRow, topRows] = await Promise.all([
+    db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL', threadId),
+    db.all(
+      `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
+       FROM comments c
+       LEFT JOIN users u ON u.id = c.user_id
+       WHERE c.thread_id = ? AND c.parent_id IS NULL AND c.block_index IS NULL
+       ORDER BY c.id DESC LIMIT ? OFFSET ?`,
+      threadId, size, page * size,
+    ),
+  ]);
+  const totalElements = totalRow?.c || 0;
+  if (topRows.length === 0) return { content: [], totalElements, page, size };
+
+  const topIds = topRows.map((r) => r.id);
+  const topPlaceholders = topIds.map(() => '?').join(',');
+  const replyRows = await db.all(
+    `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
+     FROM comments c
+     LEFT JOIN users u ON u.id = c.user_id
+     WHERE c.parent_id IN (${topPlaceholders})
+     ORDER BY c.id ASC`,
+    ...topIds,
+  );
+
+  const allIds = [...topIds, ...replyRows.map((r) => r.id)];
+  const allPlaceholders = allIds.map(() => '?').join(',');
+  const [voteRows, reactionRows] = await Promise.all([
+    db.all(`SELECT comment_id, user_id, value FROM comment_votes WHERE comment_id IN (${allPlaceholders})`, ...allIds),
+    db.all(`SELECT comment_id, user_id, emoji FROM comment_reactions WHERE comment_id IN (${allPlaceholders})`, ...allIds),
+  ]);
+
+  const voteScores = new Map();
+  const myVotes = new Map();
+  for (const v of voteRows) {
+    voteScores.set(v.comment_id, (voteScores.get(v.comment_id) || 0) + Number(v.value || 0));
+    if (viewerId && v.user_id === viewerId) myVotes.set(v.comment_id, Number(v.value || 0));
+  }
+
+  const reactionMap = new Map();
+  for (const r of reactionRows) {
+    let byEmoji = reactionMap.get(r.comment_id);
+    if (!byEmoji) {
+      byEmoji = new Map();
+      reactionMap.set(r.comment_id, byEmoji);
+    }
+    const entry = byEmoji.get(r.emoji) || { emoji: r.emoji, count: 0, reacted: false };
+    entry.count += 1;
+    if (viewerId && r.user_id === viewerId) entry.reacted = true;
+    byEmoji.set(r.emoji, entry);
+  }
+
+  const formatRow = (row) => ({
+    id: row.id,
+    threadId: row.thread_id,
+    userId: row.user_id,
+    pseudo: row.author_pseudo || 'Reader',
+    avatarUrl: row.author_avatar || '',
+    parentId: row.parent_id,
+    blockIndex: row.block_index,
+    timestampSec: row.timestamp_sec,
+    pageNumber: row.page_number,
+    body: row.deleted ? '' : row.body,
+    imageUrl: row.deleted ? '' : (row.image_url || ''),
+    spoiler: Boolean(row.spoiler),
+    deleted: Boolean(row.deleted),
+    score: voteScores.get(row.id) || 0,
+    myVote: myVotes.get(row.id) || 0,
+    reactions: Array.from(reactionMap.get(row.id)?.values() || []),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at || null,
+    replies: [],
+  });
+
+  const repliesByParent = new Map();
+  for (const r of replyRows) {
+    const arr = repliesByParent.get(r.parent_id) || [];
+    arr.push(formatRow(r));
+    repliesByParent.set(r.parent_id, arr);
+  }
+
+  const content = topRows.map((row) => {
+    const item = formatRow(row);
+    item.replies = repliesByParent.get(row.id) || [];
+    return item;
+  });
+
+  return { content, totalElements, page, size };
+}
+
 async function hydrateComment(db, row, viewerId) {
   const author = await db.get('SELECT id, pseudo, avatar_url FROM users WHERE id = ?', row.user_id);
   const voteRow = await db.get('SELECT COALESCE(SUM(value), 0) AS score FROM comment_votes WHERE comment_id = ?', row.id);
@@ -321,6 +412,7 @@ export function createCommunityServer(db, options = {}) {
         const target = new URL(appRedirect);
         target.searchParams.set('token', token);
         target.searchParams.set('pseudo', account.pseudo);
+        target.searchParams.set('avatarUrl', account.avatar_url || '');
         target.searchParams.set('provider', 'github');
         return sendRedirect(res, target.toString());
       }
@@ -346,6 +438,17 @@ export function createCommunityServer(db, options = {}) {
           chapterTitle: body.chapterTitle,
           chapterNumber: body.chapterNumber,
         });
+        if (body.includeComments) {
+          const commentsPage = await loadCommentsPage(db, thread.id, user?.id, 0, Math.min(50, Math.max(1, Number(body.size || 20))));
+          return sendJson(res, 200, {
+            workId: work.id,
+            threadId: thread.id,
+            mediaType: work.media_type,
+            source: work.source,
+            commentCount: commentsPage.totalElements,
+            comments: commentsPage,
+          });
+        }
         const count = (await db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND block_index IS NULL', thread.id))?.c || 0;
         return sendJson(res, 200, {
           workId: work.id,
@@ -389,21 +492,7 @@ export function createCommunityServer(db, options = {}) {
         if (method === 'GET') {
           const page = Math.max(0, Number(url.searchParams.get('page') || 0));
           const size = Math.min(50, Math.max(1, Number(url.searchParams.get('size') || 20)));
-          const total = (await db.get(
-            'SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL',
-            threadId,
-          ))?.c || 0;
-          const rows = await db.all(
-            'SELECT * FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
-            threadId, size, page * size,
-          );
-          const content = await Promise.all(rows.map(async (row) => {
-            const hydrated = await hydrateComment(db, row, user?.id);
-            const replies = await db.all('SELECT * FROM comments WHERE parent_id = ? ORDER BY id ASC', row.id);
-            hydrated.replies = await Promise.all(replies.map((r) => hydrateComment(db, r, user?.id)));
-            return hydrated;
-          }));
-          return sendJson(res, 200, { content, totalElements: total, page, size });
+          return sendJson(res, 200, await loadCommentsPage(db, threadId, user?.id, page, size));
         }
         if (method === 'POST') {
           if (!user) return sendJson(res, 401, { error: 'Sign in to post a comment.' });
@@ -814,7 +903,8 @@ export function createCommunityServer(db, options = {}) {
           const body = await readJsonBody(req);
           const pseudo = body.pseudo !== undefined ? String(body.pseudo).trim().slice(0, 40) : user.pseudo;
           const bio = body.bio !== undefined ? String(body.bio).trim().slice(0, 300) : user.bio;
-          await db.run('UPDATE users SET pseudo = ?, bio = ? WHERE id = ?', pseudo || user.pseudo, bio, user.id);
+          const avatarUrl = body.avatarUrl !== undefined ? String(body.avatarUrl).trim().slice(0, 500) : user.avatar_url;
+          await db.run('UPDATE users SET pseudo = ?, bio = ?, avatar_url = ? WHERE id = ?', pseudo || user.pseudo, bio, avatarUrl, user.id);
           return sendJson(res, 200, formatUser(await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', user.id)));
         }
       }
