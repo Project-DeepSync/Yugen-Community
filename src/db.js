@@ -117,6 +117,12 @@ const SCHEMA_STATEMENTS = [
     emoji TEXT NOT NULL,
     PRIMARY KEY (post_id, user_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS social_post_votes (
+    post_id INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id)
+  )`,
   `CREATE TABLE IF NOT EXISTS social_post_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id INTEGER NOT NULL REFERENCES social_posts(id) ON DELETE CASCADE,

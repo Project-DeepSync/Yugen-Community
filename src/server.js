@@ -733,10 +733,22 @@ export function createCommunityServer(db, options = {}) {
           const quoteCard = post.quote_card_id
             ? await db.get('SELECT * FROM quote_cards WHERE id = ?', post.quote_card_id)
             : null;
-          const reactionCount = (await db.get('SELECT COUNT(*) AS c FROM social_post_reactions WHERE post_id = ?', post.id))?.c || 0;
+          const reactionRows = await db.all(
+            'SELECT emoji, COUNT(*) AS count FROM social_post_reactions WHERE post_id = ? GROUP BY emoji',
+            post.id,
+          );
           const myReaction = user
             ? (await db.get('SELECT emoji FROM social_post_reactions WHERE post_id = ? AND user_id = ?', post.id, user.id))?.emoji || ''
             : '';
+          const voteRows = await db.all('SELECT user_id, value FROM social_post_votes WHERE post_id = ?', post.id);
+          let likes = 0;
+          let dislikes = 0;
+          let myVote = 0;
+          for (const v of voteRows) {
+            if (Number(v.value) > 0) likes++;
+            else if (Number(v.value) < 0) dislikes++;
+            if (user && v.user_id === user.id) myVote = Number(v.value);
+          }
           const replyCount = (await db.get('SELECT COUNT(*) AS c FROM social_post_replies WHERE post_id = ? AND deleted = 0', post.id))?.c || 0;
           return {
             id: post.id,
@@ -751,8 +763,12 @@ export function createCommunityServer(db, options = {}) {
               imageUrl: post.image_url || '',
             },
             quoteCard: quoteCard ? formatQuoteCard(quoteCard) : null,
-            reactionCount,
+            reactionCount: reactionRows.reduce((s, r) => s + Number(r.count || 0), 0),
+            reactions: reactionRows.map((r) => ({ emoji: r.emoji, count: Number(r.count || 0), reacted: r.emoji === myReaction })),
             myReaction,
+            likes,
+            dislikes,
+            myVote,
             replyCount,
             createdAt: post.created_at,
           };
@@ -807,6 +823,27 @@ export function createCommunityServer(db, options = {}) {
           'Access-Control-Allow-Origin': '*',
         });
         return res.end(buf);
+      }
+
+      if (method === 'PUT' && (match = path.match(/^\/api\/social\/posts\/(\d+)\/vote$/))) {
+        if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
+        const postId = Number(match[1]);
+        const body = await readJsonBody(req);
+        const val = Number(body.value || 0);
+        if (val === 0) {
+          await db.run('DELETE FROM social_post_votes WHERE post_id = ? AND user_id = ?', postId, user.id);
+        } else {
+          const clamped = val > 0 ? 1 : -1;
+          await db.run('INSERT OR REPLACE INTO social_post_votes (post_id, user_id, value) VALUES (?, ?, ?)', postId, user.id, clamped);
+        }
+        const voteRows = await db.all('SELECT value FROM social_post_votes WHERE post_id = ?', postId);
+        let likes = 0;
+        let dislikes = 0;
+        for (const v of voteRows) {
+          if (Number(v.value) > 0) likes++;
+          else if (Number(v.value) < 0) dislikes++;
+        }
+        return sendJson(res, 200, { likes, dislikes, myVote: val === 0 ? 0 : (val > 0 ? 1 : -1) });
       }
 
       if (method === 'PUT' && (match = path.match(/^\/api\/social\/posts\/(\d+)\/reaction$/))) {
