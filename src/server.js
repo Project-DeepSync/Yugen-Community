@@ -56,7 +56,7 @@ function normalizeUrlPath(raw) {
 
 function normalizeMediaType(raw) {
   const upper = String(raw || 'NOVEL').trim().toUpperCase();
-  if (upper === 'ANIME' || upper === 'MANGA' || upper === 'NOVEL') return upper;
+  if (upper === 'ANIME' || upper === 'MANGA' || upper === 'NOVEL' || upper === 'MOVIES') return upper;
   return 'NOVEL';
 }
 
@@ -667,8 +667,8 @@ export function createCommunityServer(db, options = {}) {
         const card = await db.get('SELECT * FROM quote_cards WHERE id = ?', info.lastInsertRowid);
         if (body.shareToFeed) {
           await db.run(
-            'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, spoiler) VALUES (?, ?, ?, ?, ?, ?)',
-            user.id, workId, card.id, String(body.caption || ''), quotedText, body.spoiler ? 1 : 0,
+            'INSERT INTO social_posts (user_id, work_id, quote_card_id, media_type, text, quoted_text, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            user.id, workId, card.id, normalizeMediaType(body.mediaType || 'NOVEL'), String(body.caption || ''), quotedText, body.spoiler ? 1 : 0,
           );
         }
         return sendJson(res, 201, formatQuoteCard(card));
@@ -718,9 +718,15 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'GET' && path === '/api/social/feed') {
         const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') || 20)));
         const cursor = Number(url.searchParams.get('cursor') || 0);
-        const rows = cursor > 0
-          ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND id < ? ORDER BY id DESC LIMIT ?', cursor, limit)
-          : await db.all('SELECT * FROM social_posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?', limit);
+        const mediaParam = url.searchParams.get('mediaType');
+        const mediaType = mediaParam ? normalizeMediaType(mediaParam) : null;
+        const rows = mediaType
+          ? (cursor > 0
+            ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND media_type = ? AND id < ? ORDER BY id DESC LIMIT ?', mediaType, cursor, limit)
+            : await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND media_type = ? ORDER BY id DESC LIMIT ?', mediaType, limit))
+          : (cursor > 0
+            ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND id < ? ORDER BY id DESC LIMIT ?', cursor, limit)
+            : await db.all('SELECT * FROM social_posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?', limit));
 
         const items = await Promise.all(rows.map(async (post) => {
           const author = await db.get('SELECT id, pseudo, avatar_url FROM users WHERE id = ?', post.user_id);
@@ -734,6 +740,7 @@ export function createCommunityServer(db, options = {}) {
           const replyCount = (await db.get('SELECT COUNT(*) AS c FROM social_post_replies WHERE post_id = ? AND deleted = 0', post.id))?.c || 0;
           return {
             id: post.id,
+            mediaType: post.media_type || 'NOVEL',
             author: { id: author?.id || 0, pseudo: author?.pseudo || 'Reader', avatarUrl: author?.avatar_url || '' },
             spoiler: Boolean(post.spoiler),
             deleted: Boolean(post.deleted),
@@ -761,10 +768,11 @@ export function createCommunityServer(db, options = {}) {
         const imageUrl = String(body.imageUrl || '').trim();
         if (!text && !imageUrl && !body.quoteCardId) return sendJson(res, 400, { error: 'Post text or image is required.' });
         const info = await db.run(
-          'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, review_text, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO social_posts (user_id, work_id, quote_card_id, media_type, text, quoted_text, review_text, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
           user.id,
           body.workId ?? null,
           body.quoteCardId ?? null,
+          normalizeMediaType(body.mediaType || 'NOVEL'),
           text,
           String(body.quotedText || ''),
           String(body.reviewText || ''),

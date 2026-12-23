@@ -102,6 +102,7 @@ const SCHEMA_STATEMENTS = [
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     work_id INTEGER REFERENCES works(id) ON DELETE SET NULL,
     quote_card_id INTEGER REFERENCES quote_cards(id) ON DELETE SET NULL,
+    media_type TEXT NOT NULL DEFAULT 'NOVEL',
     text TEXT NOT NULL DEFAULT '',
     quoted_text TEXT NOT NULL DEFAULT '',
     review_text TEXT NOT NULL DEFAULT '',
@@ -290,6 +291,11 @@ export async function openDatabase(dbPath = process.env.DATABASE_PATH || './data
 
   for (const stmt of SCHEMA_STATEMENTS) {
     await db.exec(stmt);
+  }
+  try {
+    await db.exec("ALTER TABLE social_posts ADD COLUMN media_type TEXT NOT NULL DEFAULT 'NOVEL'");
+  } catch {
+    // Column already exists
   }
   return db;
 }
