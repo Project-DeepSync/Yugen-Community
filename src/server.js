@@ -193,7 +193,10 @@ export function createCommunityServer(db, options = {}) {
     }
 
     try {
-      const baseUrl = `http://${req.headers.host || 'localhost'}`;
+      const reqHost = req.headers.host || 'localhost';
+      const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const proto = fwdProto || (reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1') ? 'http' : 'https');
+      const baseUrl = `${proto}://${reqHost}`;
       const url = new URL(req.url || '/', baseUrl);
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const method = req.method || 'GET';
