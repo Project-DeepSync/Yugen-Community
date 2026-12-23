@@ -62,33 +62,42 @@ export function verifyToken(token) {
   }
 }
 
-export function upsertOAuthUser(db, { provider, providerUserId, email, pseudo, avatarUrl }) {
-  const existingLink = db.prepare(
-    'SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?'
-  ).get(provider, String(providerUserId));
+export async function upsertOAuthUser(db, { provider, providerUserId, email, pseudo, avatarUrl }) {
+  const existingLink = await db.get(
+    'SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_user_id = ?',
+    provider,
+    String(providerUserId),
+  );
 
   let user;
   if (existingLink) {
-    user = db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?').get(existingLink.user_id);
+    user = await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', existingLink.user_id);
   } else if (email) {
-    user = db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE lower(email) = lower(?)').get(email);
+    user = await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE lower(email) = lower(?)', email);
   }
 
   if (!user) {
     const cleanPseudo = (pseudo || (email ? email.split('@')[0] : '') || `${provider}_reader`).slice(0, 40);
-    const info = db.prepare(
-      'INSERT INTO users (email, pseudo, avatar_url) VALUES (?, ?, ?)'
-    ).run(email || null, cleanPseudo, avatarUrl || '');
-    user = db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?').get(info.lastInsertRowid);
+    const info = await db.run(
+      'INSERT INTO users (email, pseudo, avatar_url) VALUES (?, ?, ?)',
+      email || null,
+      cleanPseudo,
+      avatarUrl || '',
+    );
+    user = await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', info.lastInsertRowid);
   } else if (avatarUrl && !user.avatar_url) {
-    db.prepare('UPDATE users SET avatar_url = ? WHERE id = ?').run(avatarUrl, user.id);
+    await db.run('UPDATE users SET avatar_url = ? WHERE id = ?', avatarUrl, user.id);
     user.avatar_url = avatarUrl;
   }
 
   if (!existingLink) {
-    db.prepare(
-      'INSERT OR IGNORE INTO oauth_accounts (user_id, provider, provider_user_id, email) VALUES (?, ?, ?, ?)'
-    ).run(user.id, provider, String(providerUserId), email || '');
+    await db.run(
+      'INSERT OR IGNORE INTO oauth_accounts (user_id, provider, provider_user_id, email) VALUES (?, ?, ?, ?)',
+      user.id,
+      provider,
+      String(providerUserId),
+      email || '',
+    );
   }
 
   return user;

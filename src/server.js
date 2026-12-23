@@ -71,55 +71,61 @@ function formatUser(user) {
   };
 }
 
-function getAuthUser(req, db) {
+async function getAuthUser(req, db) {
   const auth = req.headers.authorization || '';
   if (!auth.startsWith('Bearer ')) return null;
   const payload = verifyToken(auth.slice(7).trim());
   if (!payload?.sub) return null;
-  return db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?').get(payload.sub) || null;
+  return (await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', payload.sub)) || null;
 }
 
-function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKey, title, coverUrl, publicUrl }) {
+async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKey, title, coverUrl, publicUrl }) {
   const mt = normalizeMediaType(mediaType);
   const src = String(source || 'yugen').trim().toLowerCase().slice(0, 80) || 'yugen';
   const wk = normalizeUrlPath(workKey || publicUrl || title || 'default');
-  const existing = db.prepare(
-    'SELECT * FROM works WHERE media_type = ? AND source = ? AND work_key = ?'
-  ).get(mt, src, wk);
+  const existing = await db.get(
+    'SELECT * FROM works WHERE media_type = ? AND source = ? AND work_key = ?',
+    mt, src, wk,
+  );
   if (existing) {
     if ((title && !existing.title) || (coverUrl && !existing.cover_url)) {
-      db.prepare('UPDATE works SET title = COALESCE(NULLIF(?, \'\'), title), cover_url = COALESCE(NULLIF(?, \'\'), cover_url) WHERE id = ?')
-        .run(title || '', coverUrl || '', existing.id);
+      await db.run(
+        "UPDATE works SET title = COALESCE(NULLIF(?, ''), title), cover_url = COALESCE(NULLIF(?, ''), cover_url) WHERE id = ?",
+        title || '', coverUrl || '', existing.id,
+      );
     }
     return existing;
   }
-  const info = db.prepare(
-    'INSERT INTO works (media_type, source, work_key, canonical_key, title, cover_url, public_url) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(mt, src, wk, canonicalKey || '', title || '', coverUrl || '', publicUrl || '');
-  return db.prepare('SELECT * FROM works WHERE id = ?').get(info.lastInsertRowid);
+  const info = await db.run(
+    'INSERT INTO works (media_type, source, work_key, canonical_key, title, cover_url, public_url) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    mt, src, wk, canonicalKey || '', title || '', coverUrl || '', publicUrl || '',
+  );
+  return db.get('SELECT * FROM works WHERE id = ?', info.lastInsertRowid);
 }
 
-function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, chapterNumber }) {
+async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, chapterNumber }) {
   const ck = normalizeUrlPath(chapterKey || chapterTitle || 'default');
-  const existing = db.prepare('SELECT * FROM threads WHERE work_id = ? AND chapter_key = ?').get(workId, ck);
+  const existing = await db.get('SELECT * FROM threads WHERE work_id = ? AND chapter_key = ?', workId, ck);
   if (existing) return existing;
-  const info = db.prepare(
-    'INSERT INTO threads (work_id, chapter_key, chapter_title, chapter_number) VALUES (?, ?, ?, ?)'
-  ).run(workId, ck, chapterTitle || '', chapterNumber ?? null);
-  return db.prepare('SELECT * FROM threads WHERE id = ?').get(info.lastInsertRowid);
+  const info = await db.run(
+    'INSERT INTO threads (work_id, chapter_key, chapter_title, chapter_number) VALUES (?, ?, ?, ?)',
+    workId, ck, chapterTitle || '', chapterNumber ?? null,
+  );
+  return db.get('SELECT * FROM threads WHERE id = ?', info.lastInsertRowid);
 }
 
-function hydrateComment(db, row, viewerId) {
-  const author = db.prepare('SELECT id, pseudo, avatar_url FROM users WHERE id = ?').get(row.user_id);
-  const voteRow = db.prepare('SELECT COALESCE(SUM(value), 0) AS score FROM comment_votes WHERE comment_id = ?').get(row.id);
+async function hydrateComment(db, row, viewerId) {
+  const author = await db.get('SELECT id, pseudo, avatar_url FROM users WHERE id = ?', row.user_id);
+  const voteRow = await db.get('SELECT COALESCE(SUM(value), 0) AS score FROM comment_votes WHERE comment_id = ?', row.id);
   const myVote = viewerId
-    ? db.prepare('SELECT value FROM comment_votes WHERE comment_id = ? AND user_id = ?').get(row.id, viewerId)?.value || 0
+    ? (await db.get('SELECT value FROM comment_votes WHERE comment_id = ? AND user_id = ?', row.id, viewerId))?.value || 0
     : 0;
-  const reactionRows = db.prepare(
-    'SELECT emoji, COUNT(*) AS count FROM comment_reactions WHERE comment_id = ? GROUP BY emoji'
-  ).all(row.id);
+  const reactionRows = await db.all(
+    'SELECT emoji, COUNT(*) AS count FROM comment_reactions WHERE comment_id = ? GROUP BY emoji',
+    row.id,
+  );
   const myReactions = viewerId
-    ? db.prepare('SELECT emoji FROM comment_reactions WHERE comment_id = ? AND user_id = ?').all(row.id, viewerId).map((r) => r.emoji)
+    ? (await db.all('SELECT emoji FROM comment_reactions WHERE comment_id = ? AND user_id = ?', row.id, viewerId)).map((r) => r.emoji)
     : [];
 
   return {
@@ -191,7 +197,7 @@ export function createCommunityServer(db, options = {}) {
       const url = new URL(req.url || '/', baseUrl);
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const method = req.method || 'GET';
-      const user = getAuthUser(req, db);
+      const user = await getAuthUser(req, db);
 
       // Health & server info
       if (method === 'GET' && (path === '/health' || path === '/api/health' || path === '/api/info')) {
@@ -199,6 +205,7 @@ export function createCommunityServer(db, options = {}) {
           status: 'ok',
           service: 'yugen-community-server',
           version: '1.0.0',
+          storage: process.env.TURSO_DATABASE_URL ? 'turso' : 'sqlite',
           mediaTypes: ['ANIME', 'MANGA', 'NOVEL'],
           universalSources: true,
           authProviders: {
@@ -217,11 +224,13 @@ export function createCommunityServer(db, options = {}) {
         const pseudo = String(body.pseudo || email.split('@')[0] || 'Reader').trim().slice(0, 40);
         if (!email || !email.includes('@')) return sendJson(res, 400, { error: 'Valid email is required.' });
         if (password.length < 6) return sendJson(res, 400, { error: 'Password must be at least 6 characters.' });
-        const exists = db.prepare('SELECT id FROM users WHERE lower(email) = ?').get(email);
+        const exists = await db.get('SELECT id FROM users WHERE lower(email) = ?', email);
         if (exists) return sendJson(res, 409, { error: 'An account with this email already exists.' });
-        const info = db.prepare('INSERT INTO users (email, password_hash, pseudo) VALUES (?, ?, ?)')
-          .run(email, hashPassword(password), pseudo || 'Reader');
-        const created = db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?').get(info.lastInsertRowid);
+        const info = await db.run(
+          'INSERT INTO users (email, password_hash, pseudo) VALUES (?, ?, ?)',
+          email, hashPassword(password), pseudo || 'Reader',
+        );
+        const created = await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', info.lastInsertRowid);
         return sendJson(res, 201, { token: signToken(created), pseudo: created.pseudo, user: formatUser(created) });
       }
 
@@ -229,7 +238,7 @@ export function createCommunityServer(db, options = {}) {
         const body = await readJsonBody(req);
         const email = String(body.email || '').trim().toLowerCase();
         const password = String(body.password || '');
-        const found = db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(email);
+        const found = await db.get('SELECT * FROM users WHERE lower(email) = ?', email);
         if (!found || !verifyPassword(password, found.password_hash)) {
           return sendJson(res, 401, { error: 'Invalid email or password.' });
         }
@@ -242,7 +251,7 @@ export function createCommunityServer(db, options = {}) {
         const profile = body.idToken
           ? await oauthHandlers.verifyGoogleIdToken(body.idToken)
           : await oauthHandlers.exchangeGoogleCode(body.code, body.redirectUri || `${baseUrl}/api/auth/google/callback`);
-        const account = upsertOAuthUser(db, profile);
+        const account = await upsertOAuthUser(db, profile);
         return sendJson(res, 200, { token: signToken(account), pseudo: account.pseudo, user: formatUser(account) });
       }
 
@@ -266,7 +275,7 @@ export function createCommunityServer(db, options = {}) {
         if (!code) return sendJson(res, 400, { error: 'Missing Google OAuth code.' });
         const callbackUrl = process.env.GOOGLE_REDIRECT_URI || `${baseUrl}/api/auth/google/callback`;
         const profile = await oauthHandlers.exchangeGoogleCode(code, callbackUrl);
-        const account = upsertOAuthUser(db, profile);
+        const account = await upsertOAuthUser(db, profile);
         const token = signToken(account);
         const target = new URL(appRedirect);
         target.searchParams.set('token', token);
@@ -281,7 +290,7 @@ export function createCommunityServer(db, options = {}) {
         const profile = body.accessToken
           ? await oauthHandlers.verifyGitHubAccessToken(body.accessToken)
           : await oauthHandlers.exchangeGitHubCode(body.code, body.redirectUri || `${baseUrl}/api/auth/github/callback`);
-        const account = upsertOAuthUser(db, profile);
+        const account = await upsertOAuthUser(db, profile);
         return sendJson(res, 200, { token: signToken(account), pseudo: account.pseudo, user: formatUser(account) });
       }
 
@@ -304,7 +313,7 @@ export function createCommunityServer(db, options = {}) {
         if (!code) return sendJson(res, 400, { error: 'Missing GitHub OAuth code.' });
         const callbackUrl = process.env.GITHUB_REDIRECT_URI || `${baseUrl}/api/auth/github/callback`;
         const profile = await oauthHandlers.exchangeGitHubCode(code, callbackUrl);
-        const account = upsertOAuthUser(db, profile);
+        const account = await upsertOAuthUser(db, profile);
         const token = signToken(account);
         const target = new URL(appRedirect);
         target.searchParams.set('token', token);
@@ -317,10 +326,10 @@ export function createCommunityServer(db, options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // --- UNIVERSAL THREAD RESOLUTION (ALL YUGEN SOURCES + ANIME/MANGA/NOVEL) ---
+      // --- UNIVERSAL THREAD RESOLUTION ---
       if (method === 'POST' && path === '/api/threads/resolve') {
         const body = await readJsonBody(req);
-        const work = resolveOrCreateWork(db, {
+        const work = await resolveOrCreateWork(db, {
           mediaType: body.mediaType,
           source: body.source,
           workKey: body.workKey || body.publicUrl,
@@ -329,12 +338,12 @@ export function createCommunityServer(db, options = {}) {
           coverUrl: body.coverUrl,
           publicUrl: body.publicUrl,
         });
-        const thread = resolveOrCreateThread(db, work.id, {
+        const thread = await resolveOrCreateThread(db, work.id, {
           chapterKey: body.chapterKey,
           chapterTitle: body.chapterTitle,
           chapterNumber: body.chapterNumber,
         });
-        const count = db.prepare('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND block_index IS NULL').get(thread.id)?.c || 0;
+        const count = (await db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND block_index IS NULL', thread.id))?.c || 0;
         return sendJson(res, 200, {
           workId: work.id,
           threadId: thread.id,
@@ -344,12 +353,11 @@ export function createCommunityServer(db, options = {}) {
         });
       }
 
-      // Legacy Novel Realm compatibility endpoints (auto-registering works & chapters!)
       if (method === 'POST' && path === '/api/sheets/lookup') {
         const body = await readJsonBody(req);
         const first = Array.isArray(body.entries) ? body.entries[0] : null;
         if (!first) return sendJson(res, 400, { error: 'Missing entries' });
-        const work = resolveOrCreateWork(db, {
+        const work = await resolveOrCreateWork(db, {
           mediaType: 'NOVEL',
           source: first.source || 'yugen',
           workKey: first.address || '/',
@@ -361,35 +369,37 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'POST' && path === '/api/editions/chapters') {
         const body = await readJsonBody(req);
         const editions = Array.isArray(body.editions) ? body.editions : [];
-        const results = editions.map((ed) => {
-          const rows = db.prepare('SELECT id, chapter_key AS address, chapter_title AS title FROM threads WHERE work_id = ? AND id > ? ORDER BY id ASC LIMIT 200')
-            .all(ed.editionId, ed.afterChapterId || 0);
+        const results = await Promise.all(editions.map(async (ed) => {
+          const rows = await db.all(
+            'SELECT id, chapter_key AS address, chapter_title AS title FROM threads WHERE work_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
+            ed.editionId, ed.afterChapterId || 0,
+          );
           return { editionId: ed.editionId, chapters: rows, more: rows.length === 200 };
-        });
+        }));
         return sendJson(res, 200, results);
       }
 
-      // --- COMMENTS (THREADS & CHAPTERS ALIAS) ---
+      // --- COMMENTS ---
       let match;
       if ((match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/comments$/))) {
         const threadId = Number(match[1]);
         if (method === 'GET') {
           const page = Math.max(0, Number(url.searchParams.get('page') || 0));
           const size = Math.min(50, Math.max(1, Number(url.searchParams.get('size') || 20)));
-          const total = db.prepare(
-            'SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL'
-          ).get(threadId)?.c || 0;
-          const rows = db.prepare(
-            'SELECT * FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL ORDER BY id DESC LIMIT ? OFFSET ?'
-          ).all(threadId, size, page * size);
-          const content = rows.map((row) => {
-            const hydrated = hydrateComment(db, row, user?.id);
-            const replies = db.prepare(
-              'SELECT * FROM comments WHERE parent_id = ? ORDER BY id ASC'
-            ).all(row.id);
-            hydrated.replies = replies.map((r) => hydrateComment(db, r, user?.id));
+          const total = (await db.get(
+            'SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL',
+            threadId,
+          ))?.c || 0;
+          const rows = await db.all(
+            'SELECT * FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+            threadId, size, page * size,
+          );
+          const content = await Promise.all(rows.map(async (row) => {
+            const hydrated = await hydrateComment(db, row, user?.id);
+            const replies = await db.all('SELECT * FROM comments WHERE parent_id = ? ORDER BY id ASC', row.id);
+            hydrated.replies = await Promise.all(replies.map((r) => hydrateComment(db, r, user?.id)));
             return hydrated;
-          });
+          }));
           return sendJson(res, 200, { content, totalElements: total, page, size });
         }
         if (method === 'POST') {
@@ -398,9 +408,8 @@ export function createCommunityServer(db, options = {}) {
           const text = String(body.body || '').trim();
           const imageUrl = String(body.imageUrl || '').trim();
           if (!text && !imageUrl) return sendJson(res, 400, { error: 'Comment cannot be empty.' });
-          const info = db.prepare(
-            'INSERT INTO comments (thread_id, user_id, parent_id, block_index, timestamp_sec, page_number, body, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          ).run(
+          const info = await db.run(
+            'INSERT INTO comments (thread_id, user_id, parent_id, block_index, timestamp_sec, page_number, body, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
             threadId,
             user.id,
             body.parentId ?? null,
@@ -411,26 +420,26 @@ export function createCommunityServer(db, options = {}) {
             imageUrl,
             body.spoiler ? 1 : 0,
           );
-          const created = db.prepare('SELECT * FROM comments WHERE id = ?').get(info.lastInsertRowid);
-          return sendJson(res, 201, hydrateComment(db, created, user.id));
+          const created = await db.get('SELECT * FROM comments WHERE id = ?', info.lastInsertRowid);
+          return sendJson(res, 201, await hydrateComment(db, created, user.id));
         }
       }
 
       if ((match = path.match(/^\/api\/comments\/(\d+)$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const commentId = Number(match[1]);
-        const existing = db.prepare('SELECT * FROM comments WHERE id = ?').get(commentId);
+        const existing = await db.get('SELECT * FROM comments WHERE id = ?', commentId);
         if (!existing) return sendJson(res, 404, { error: 'Comment not found.' });
         if (existing.user_id !== user.id) return sendJson(res, 403, { error: 'Not allowed.' });
         if (method === 'PATCH') {
           const body = await readJsonBody(req);
           const text = String(body.body || '').trim();
           if (!text) return sendJson(res, 400, { error: 'Comment cannot be empty.' });
-          db.prepare("UPDATE comments SET body = ?, updated_at = datetime('now') WHERE id = ?").run(text, commentId);
-          return sendJson(res, 200, hydrateComment(db, db.prepare('SELECT * FROM comments WHERE id = ?').get(commentId), user.id));
+          await db.run("UPDATE comments SET body = ?, updated_at = datetime('now') WHERE id = ?", text, commentId);
+          return sendJson(res, 200, await hydrateComment(db, await db.get('SELECT * FROM comments WHERE id = ?', commentId), user.id));
         }
         if (method === 'DELETE') {
-          db.prepare('UPDATE comments SET deleted = 1, body = \'\' WHERE id = ?').run(commentId);
+          await db.run("UPDATE comments SET deleted = 1, body = '' WHERE id = ?", commentId);
           return sendJson(res, 200, { ok: true });
         }
       }
@@ -441,12 +450,12 @@ export function createCommunityServer(db, options = {}) {
         const body = await readJsonBody(req);
         const val = Number(body.value || 0);
         if (val === 0) {
-          db.prepare('DELETE FROM comment_votes WHERE comment_id = ? AND user_id = ?').run(commentId, user.id);
+          await db.run('DELETE FROM comment_votes WHERE comment_id = ? AND user_id = ?', commentId, user.id);
         } else {
           const clamped = val > 0 ? 1 : -1;
-          db.prepare('INSERT OR REPLACE INTO comment_votes (comment_id, user_id, value) VALUES (?, ?, ?)').run(commentId, user.id, clamped);
+          await db.run('INSERT OR REPLACE INTO comment_votes (comment_id, user_id, value) VALUES (?, ?, ?)', commentId, user.id, clamped);
         }
-        const score = db.prepare('SELECT COALESCE(SUM(value), 0) AS s FROM comment_votes WHERE comment_id = ?').get(commentId)?.s || 0;
+        const score = (await db.get('SELECT COALESCE(SUM(value), 0) AS s FROM comment_votes WHERE comment_id = ?', commentId))?.s || 0;
         return sendJson(res, 200, { score, myVote: val === 0 ? 0 : (val > 0 ? 1 : -1) });
       }
 
@@ -456,23 +465,24 @@ export function createCommunityServer(db, options = {}) {
         const body = await readJsonBody(req);
         const emoji = String(body.emoji || '').trim().slice(0, 16);
         if (!emoji) return sendJson(res, 400, { error: 'Emoji is required.' });
-        const exists = db.prepare('SELECT 1 FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji = ?').get(commentId, user.id, emoji);
+        const exists = await db.get('SELECT 1 FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji = ?', commentId, user.id, emoji);
         if (exists) {
-          db.prepare('DELETE FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji = ?').run(commentId, user.id, emoji);
+          await db.run('DELETE FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji = ?', commentId, user.id, emoji);
         } else {
-          db.prepare('INSERT INTO comment_reactions (comment_id, user_id, emoji) VALUES (?, ?, ?)').run(commentId, user.id, emoji);
+          await db.run('INSERT INTO comment_reactions (comment_id, user_id, emoji) VALUES (?, ?, ?)', commentId, user.id, emoji);
         }
         return sendJson(res, 200, { ok: true, reacted: !exists });
       }
 
-      // --- PASSAGE COMMENTS & REACTIONS (NOVEL REALM) ---
+      // --- PASSAGE COMMENTS & REACTIONS ---
       if (method === 'GET' && (match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/passages\/(\d+)\/comments$/))) {
         const threadId = Number(match[1]);
         const block = Number(match[2]);
-        const rows = db.prepare(
-          'SELECT * FROM comments WHERE thread_id = ? AND block_index = ? AND parent_id IS NULL ORDER BY id DESC'
-        ).all(threadId, block);
-        return sendJson(res, 200, { content: rows.map((r) => hydrateComment(db, r, user?.id)) });
+        const rows = await db.all(
+          'SELECT * FROM comments WHERE thread_id = ? AND block_index = ? AND parent_id IS NULL ORDER BY id DESC',
+          threadId, block,
+        );
+        return sendJson(res, 200, { content: await Promise.all(rows.map((r) => hydrateComment(db, r, user?.id))) });
       }
 
       if (method === 'POST' && (match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/passages\/comments$/))) {
@@ -482,10 +492,11 @@ export function createCommunityServer(db, options = {}) {
         const text = String(body.body || '').trim();
         const blockIndex = Number(body.blockIndex);
         if (!text || !Number.isFinite(blockIndex)) return sendJson(res, 400, { error: 'Invalid passage comment.' });
-        const info = db.prepare(
-          'INSERT INTO comments (thread_id, user_id, block_index, body, spoiler) VALUES (?, ?, ?, ?, ?)'
-        ).run(threadId, user.id, blockIndex, text, body.spoiler ? 1 : 0);
-        return sendJson(res, 201, hydrateComment(db, db.prepare('SELECT * FROM comments WHERE id = ?').get(info.lastInsertRowid), user.id));
+        const info = await db.run(
+          'INSERT INTO comments (thread_id, user_id, block_index, body, spoiler) VALUES (?, ?, ?, ?, ?)',
+          threadId, user.id, blockIndex, text, body.spoiler ? 1 : 0,
+        );
+        return sendJson(res, 201, await hydrateComment(db, await db.get('SELECT * FROM comments WHERE id = ?', info.lastInsertRowid), user.id));
       }
 
       if (method === 'PUT' && (match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/passages\/reactions$/))) {
@@ -495,26 +506,32 @@ export function createCommunityServer(db, options = {}) {
         const blockIndex = Number(body.blockIndex);
         const emoji = String(body.emoji || '').trim().slice(0, 16);
         if (!emoji || !Number.isFinite(blockIndex)) return sendJson(res, 400, { error: 'Invalid reaction.' });
-        const exists = db.prepare(
-          'SELECT 1 FROM passage_reactions WHERE thread_id = ? AND block_index = ? AND user_id = ? AND emoji = ?'
-        ).get(threadId, blockIndex, user.id, emoji);
+        const exists = await db.get(
+          'SELECT 1 FROM passage_reactions WHERE thread_id = ? AND block_index = ? AND user_id = ? AND emoji = ?',
+          threadId, blockIndex, user.id, emoji,
+        );
         if (exists) {
-          db.prepare('DELETE FROM passage_reactions WHERE thread_id = ? AND block_index = ? AND user_id = ? AND emoji = ?')
-            .run(threadId, blockIndex, user.id, emoji);
+          await db.run(
+            'DELETE FROM passage_reactions WHERE thread_id = ? AND block_index = ? AND user_id = ? AND emoji = ?',
+            threadId, blockIndex, user.id, emoji,
+          );
         } else {
-          db.prepare('INSERT INTO passage_reactions (thread_id, block_index, user_id, emoji) VALUES (?, ?, ?, ?)')
-            .run(threadId, blockIndex, user.id, emoji);
+          await db.run(
+            'INSERT INTO passage_reactions (thread_id, block_index, user_id, emoji) VALUES (?, ?, ?, ?)',
+            threadId, blockIndex, user.id, emoji,
+          );
         }
-        const counts = db.prepare(
-          'SELECT emoji, COUNT(*) AS count FROM passage_reactions WHERE thread_id = ? AND block_index = ? GROUP BY emoji'
-        ).all(threadId, blockIndex);
+        const counts = await db.all(
+          'SELECT emoji, COUNT(*) AS count FROM passage_reactions WHERE thread_id = ? AND block_index = ? GROUP BY emoji',
+          threadId, blockIndex,
+        );
         return sendJson(res, 200, { blockIndex, reactions: counts });
       }
 
-      // --- QUOTE CARDS (NOVEL REALM) ---
+      // --- QUOTE CARDS ---
       if (method === 'GET' && path === '/api/me/quotes') {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
-        const rows = db.prepare('SELECT * FROM quote_cards WHERE user_id = ? ORDER BY id DESC').all(user.id);
+        const rows = await db.all('SELECT * FROM quote_cards WHERE user_id = ? ORDER BY id DESC', user.id);
         return sendJson(res, 200, { items: rows.map(formatQuoteCard) });
       }
 
@@ -525,20 +542,19 @@ export function createCommunityServer(db, options = {}) {
         if (!quotedText) return sendJson(res, 400, { error: 'Quoted text is required.' });
         let workId = body.workId ?? null;
         if (!workId && body.source && body.workKey) {
-          workId = resolveOrCreateWork(db, {
+          workId = (await resolveOrCreateWork(db, {
             mediaType: body.mediaType || 'NOVEL',
             source: body.source,
             workKey: body.workKey,
             title: body.workTitle || '',
             coverUrl: body.coverUrl || '',
-          }).id;
+          })).id;
         }
-        const info = db.prepare(`
-          INSERT INTO quote_cards (
+        const info = await db.run(
+          `INSERT INTO quote_cards (
             user_id, work_id, media_type, source, work_title, author_name, chapter_title, cover_url,
             quoted_text, template, backdrop, font_family, text_align, italic, signature, spoiler
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           user.id,
           workId,
           normalizeMediaType(body.mediaType || 'NOVEL'),
@@ -556,11 +572,12 @@ export function createCommunityServer(db, options = {}) {
           String(body.signature || user.pseudo || ''),
           body.spoiler ? 1 : 0,
         );
-        const card = db.prepare('SELECT * FROM quote_cards WHERE id = ?').get(info.lastInsertRowid);
+        const card = await db.get('SELECT * FROM quote_cards WHERE id = ?', info.lastInsertRowid);
         if (body.shareToFeed) {
-          db.prepare(
-            'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, spoiler) VALUES (?, ?, ?, ?, ?, ?)'
-          ).run(user.id, workId, card.id, String(body.caption || ''), quotedText, body.spoiler ? 1 : 0);
+          await db.run(
+            'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, spoiler) VALUES (?, ?, ?, ?, ?, ?)',
+            user.id, workId, card.id, String(body.caption || ''), quotedText, body.spoiler ? 1 : 0,
+          );
         }
         return sendJson(res, 201, formatQuoteCard(card));
       }
@@ -568,19 +585,18 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'PUT' && (match = path.match(/^\/api\/quotes\/(\d+)\/card$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const id = Number(match[1]);
-        const existing = db.prepare('SELECT * FROM quote_cards WHERE id = ? AND user_id = ?').get(id, user.id);
+        const existing = await db.get('SELECT * FROM quote_cards WHERE id = ? AND user_id = ?', id, user.id);
         if (!existing) return sendJson(res, 404, { error: 'Quote card not found.' });
         const body = await readJsonBody(req);
-        db.prepare(`
-          UPDATE quote_cards SET
+        await db.run(
+          `UPDATE quote_cards SET
             template = COALESCE(?, template),
             backdrop = COALESCE(?, backdrop),
             font_family = COALESCE(?, font_family),
             text_align = COALESCE(?, text_align),
             italic = COALESCE(?, italic),
             signature = COALESCE(?, signature)
-          WHERE id = ?
-        `).run(
+          WHERE id = ?`,
           body.template ?? null,
           body.backdrop ?? null,
           body.fontFamily ?? null,
@@ -589,21 +605,20 @@ export function createCommunityServer(db, options = {}) {
           body.signature ?? null,
           id,
         );
-        return sendJson(res, 200, formatQuoteCard(db.prepare('SELECT * FROM quote_cards WHERE id = ?').get(id)));
+        return sendJson(res, 200, formatQuoteCard(await db.get('SELECT * FROM quote_cards WHERE id = ?', id)));
       }
 
       if (method === 'PUT' && (match = path.match(/^\/api\/quotes\/(\d+)\/spoiler$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const id = Number(match[1]);
         const body = await readJsonBody(req);
-        db.prepare('UPDATE quote_cards SET spoiler = ? WHERE id = ? AND user_id = ?').run(body.spoiler ? 1 : 0, id, user.id);
+        await db.run('UPDATE quote_cards SET spoiler = ? WHERE id = ? AND user_id = ?', body.spoiler ? 1 : 0, id, user.id);
         return sendJson(res, 200, { ok: true });
       }
 
       if (method === 'DELETE' && (match = path.match(/^\/api\/quotes\/(\d+)$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
-        const id = Number(match[1]);
-        db.prepare('DELETE FROM quote_cards WHERE id = ? AND user_id = ?').run(id, user.id);
+        await db.run('DELETE FROM quote_cards WHERE id = ? AND user_id = ?', Number(match[1]), user.id);
         return sendJson(res, 200, { ok: true });
       }
 
@@ -612,19 +627,19 @@ export function createCommunityServer(db, options = {}) {
         const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') || 20)));
         const cursor = Number(url.searchParams.get('cursor') || 0);
         const rows = cursor > 0
-          ? db.prepare('SELECT * FROM social_posts WHERE deleted = 0 AND id < ? ORDER BY id DESC LIMIT ?').all(cursor, limit)
-          : db.prepare('SELECT * FROM social_posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?').all(limit);
+          ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND id < ? ORDER BY id DESC LIMIT ?', cursor, limit)
+          : await db.all('SELECT * FROM social_posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?', limit);
 
-        const items = rows.map((post) => {
-          const author = db.prepare('SELECT id, pseudo, avatar_url FROM users WHERE id = ?').get(post.user_id);
+        const items = await Promise.all(rows.map(async (post) => {
+          const author = await db.get('SELECT id, pseudo, avatar_url FROM users WHERE id = ?', post.user_id);
           const quoteCard = post.quote_card_id
-            ? db.prepare('SELECT * FROM quote_cards WHERE id = ?').get(post.quote_card_id)
+            ? await db.get('SELECT * FROM quote_cards WHERE id = ?', post.quote_card_id)
             : null;
-          const reactionCount = db.prepare('SELECT COUNT(*) AS c FROM social_post_reactions WHERE post_id = ?').get(post.id)?.c || 0;
+          const reactionCount = (await db.get('SELECT COUNT(*) AS c FROM social_post_reactions WHERE post_id = ?', post.id))?.c || 0;
           const myReaction = user
-            ? db.prepare('SELECT emoji FROM social_post_reactions WHERE post_id = ? AND user_id = ?').get(post.id, user.id)?.emoji || ''
+            ? (await db.get('SELECT emoji FROM social_post_reactions WHERE post_id = ? AND user_id = ?', post.id, user.id))?.emoji || ''
             : '';
-          const replyCount = db.prepare('SELECT COUNT(*) AS c FROM social_post_replies WHERE post_id = ? AND deleted = 0').get(post.id)?.c || 0;
+          const replyCount = (await db.get('SELECT COUNT(*) AS c FROM social_post_replies WHERE post_id = ? AND deleted = 0', post.id))?.c || 0;
           return {
             id: post.id,
             author: { id: author?.id || 0, pseudo: author?.pseudo || 'Reader', avatarUrl: author?.avatar_url || '' },
@@ -642,7 +657,7 @@ export function createCommunityServer(db, options = {}) {
             replyCount,
             createdAt: post.created_at,
           };
-        });
+        }));
         const nextCursor = rows.length === limit ? String(rows[rows.length - 1].id) : '';
         return sendJson(res, 200, { items, nextCursor });
       }
@@ -653,9 +668,8 @@ export function createCommunityServer(db, options = {}) {
         const text = String(body.text || '').trim();
         const imageUrl = String(body.imageUrl || '').trim();
         if (!text && !imageUrl && !body.quoteCardId) return sendJson(res, 400, { error: 'Post text or image is required.' });
-        const info = db.prepare(
-          'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, review_text, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        ).run(
+        const info = await db.run(
+          'INSERT INTO social_posts (user_id, work_id, quote_card_id, text, quoted_text, review_text, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           user.id,
           body.workId ?? null,
           body.quoteCardId ?? null,
@@ -678,12 +692,12 @@ export function createCommunityServer(db, options = {}) {
         const buf = Buffer.from(rawB64, 'base64');
         if (buf.length > 750 * 1024) return sendJson(res, 413, { error: 'Image too large (max 750KB).' });
         const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-        db.prepare('INSERT INTO media (id, user_id, mime_type, data) VALUES (?, ?, ?, ?)').run(id, user.id, mimeType, buf);
+        await db.run('INSERT INTO media (id, user_id, mime_type, data) VALUES (?, ?, ?, ?)', id, user.id, mimeType, buf);
         return sendJson(res, 201, { id, url: `/api/media/${id}` });
       }
 
       if (method === 'GET' && (match = path.match(/^\/api\/media\/([a-zA-Z0-9_-]+)$/))) {
-        const mediaRow = db.prepare('SELECT mime_type, data FROM media WHERE id = ?').get(match[1]);
+        const mediaRow = await db.get('SELECT mime_type, data FROM media WHERE id = ?', match[1]);
         if (!mediaRow) return sendJson(res, 404, { error: 'Media not found.' });
         const buf = Buffer.from(mediaRow.data);
         res.writeHead(200, {
@@ -700,21 +714,23 @@ export function createCommunityServer(db, options = {}) {
         const postId = Number(match[1]);
         const body = await readJsonBody(req);
         const emoji = String(body.emoji || '❤️').slice(0, 16);
-        db.prepare('INSERT OR REPLACE INTO social_post_reactions (post_id, user_id, emoji) VALUES (?, ?, ?)').run(postId, user.id, emoji);
+        await db.run('INSERT OR REPLACE INTO social_post_reactions (post_id, user_id, emoji) VALUES (?, ?, ?)', postId, user.id, emoji);
         return sendJson(res, 200, { ok: true, emoji });
       }
 
       if (method === 'DELETE' && (match = path.match(/^\/api\/social\/posts\/(\d+)\/reaction$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
-        const postId = Number(match[1]);
-        db.prepare('DELETE FROM social_post_reactions WHERE post_id = ? AND user_id = ?').run(postId, user.id);
+        await db.run('DELETE FROM social_post_reactions WHERE post_id = ? AND user_id = ?', Number(match[1]), user.id);
         return sendJson(res, 200, { ok: true });
       }
 
       if ((match = path.match(/^\/api\/social\/posts\/(\d+)\/replies$/))) {
         const postId = Number(match[1]);
         if (method === 'GET') {
-          const rows = db.prepare('SELECT r.*, u.pseudo, u.avatar_url FROM social_post_replies r JOIN users u ON u.id = r.user_id WHERE r.post_id = ? AND r.deleted = 0 ORDER BY r.id ASC').all(postId);
+          const rows = await db.all(
+            'SELECT r.*, u.pseudo, u.avatar_url FROM social_post_replies r JOIN users u ON u.id = r.user_id WHERE r.post_id = ? AND r.deleted = 0 ORDER BY r.id ASC',
+            postId,
+          );
           return sendJson(res, 200, { items: rows });
         }
         if (method === 'POST') {
@@ -722,7 +738,7 @@ export function createCommunityServer(db, options = {}) {
           const body = await readJsonBody(req);
           const text = String(body.body || '').trim();
           if (!text) return sendJson(res, 400, { error: 'Reply cannot be empty.' });
-          const info = db.prepare('INSERT INTO social_post_replies (post_id, user_id, body) VALUES (?, ?, ?)').run(postId, user.id, text);
+          const info = await db.run('INSERT INTO social_post_replies (post_id, user_id, body) VALUES (?, ?, ?)', postId, user.id, text);
           return sendJson(res, 201, { id: info.lastInsertRowid, body: text, pseudo: user.pseudo });
         }
       }
@@ -731,55 +747,59 @@ export function createCommunityServer(db, options = {}) {
       if ((match = path.match(/^\/api\/works\/(\d+)\/reviews$/))) {
         const workId = Number(match[1]);
         if (method === 'GET') {
-          const rows = db.prepare('SELECT rv.*, u.pseudo, u.avatar_url FROM reviews rv JOIN users u ON u.id = rv.user_id WHERE rv.work_id = ? ORDER BY rv.id DESC').all(workId);
+          const rows = await db.all(
+            'SELECT rv.*, u.pseudo, u.avatar_url FROM reviews rv JOIN users u ON u.id = rv.user_id WHERE rv.work_id = ? ORDER BY rv.id DESC',
+            workId,
+          );
           return sendJson(res, 200, { items: rows });
         }
         if (method === 'PUT') {
           if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
           const body = await readJsonBody(req);
           const rating = Math.min(5, Math.max(1, Number(body.rating || 5)));
-          db.prepare(`
-            INSERT INTO reviews (work_id, user_id, rating, title, body, spoiler)
+          await db.run(
+            `INSERT INTO reviews (work_id, user_id, rating, title, body, spoiler)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(work_id, user_id) DO UPDATE SET
               rating = excluded.rating,
               title = excluded.title,
               body = excluded.body,
               spoiler = excluded.spoiler,
-              updated_at = datetime('now')
-          `).run(workId, user.id, rating, String(body.title || ''), String(body.body || ''), body.spoiler ? 1 : 0);
+              updated_at = datetime('now')`,
+            workId, user.id, rating, String(body.title || ''), String(body.body || ''), body.spoiler ? 1 : 0,
+          );
           return sendJson(res, 200, { ok: true });
         }
       }
 
       if (method === 'GET' && (match = path.match(/^\/api\/works\/(\d+)\/reviews\/summary$/))) {
-        const workId = Number(match[1]);
-        const summary = db.prepare('SELECT COUNT(*) AS count, COALESCE(AVG(rating), 0) AS average FROM reviews WHERE work_id = ?').get(workId);
-        return sendJson(res, 200, { count: summary.count, average: Number(summary.average.toFixed(2)) });
+        const summary = await db.get('SELECT COUNT(*) AS count, COALESCE(AVG(rating), 0) AS average FROM reviews WHERE work_id = ?', Number(match[1]));
+        return sendJson(res, 200, { count: summary.count, average: Number(Number(summary.average).toFixed(2)) });
       }
 
-      // --- CLOUD NOTES (ANIME / MANGA / NOVEL) ---
+      // --- CLOUD NOTES ---
       if ((match = path.match(/^\/api\/works\/(\d+)\/notes$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const workId = Number(match[1]);
         if (method === 'GET') {
-          const items = db.prepare('SELECT * FROM notes WHERE work_id = ? AND user_id = ? ORDER BY id DESC').all(workId, user.id);
+          const items = await db.all('SELECT * FROM notes WHERE work_id = ? AND user_id = ? ORDER BY id DESC', workId, user.id);
           return sendJson(res, 200, { items });
         }
         if (method === 'POST') {
           const body = await readJsonBody(req);
           const text = String(body.text || '').trim();
           if (!text) return sendJson(res, 400, { error: 'Note text is required.' });
-          const info = db.prepare(
-            'INSERT INTO notes (work_id, user_id, chapter_key, tag, position_ms, text) VALUES (?, ?, ?, ?, ?, ?)'
-          ).run(workId, user.id, String(body.chapterKey || ''), String(body.tag || ''), Number(body.positionMs || 0), text);
-          return sendJson(res, 201, db.prepare('SELECT * FROM notes WHERE id = ?').get(info.lastInsertRowid));
+          const info = await db.run(
+            'INSERT INTO notes (work_id, user_id, chapter_key, tag, position_ms, text) VALUES (?, ?, ?, ?, ?, ?)',
+            workId, user.id, String(body.chapterKey || ''), String(body.tag || ''), Number(body.positionMs || 0), text,
+          );
+          return sendJson(res, 201, await db.get('SELECT * FROM notes WHERE id = ?', info.lastInsertRowid));
         }
       }
 
       if (method === 'DELETE' && (match = path.match(/^\/api\/notes\/(\d+)$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
-        db.prepare('DELETE FROM notes WHERE id = ? AND user_id = ?').run(Number(match[1]), user.id);
+        await db.run('DELETE FROM notes WHERE id = ? AND user_id = ?', Number(match[1]), user.id);
         return sendJson(res, 200, { ok: true });
       }
 
@@ -791,18 +811,18 @@ export function createCommunityServer(db, options = {}) {
           const body = await readJsonBody(req);
           const pseudo = body.pseudo !== undefined ? String(body.pseudo).trim().slice(0, 40) : user.pseudo;
           const bio = body.bio !== undefined ? String(body.bio).trim().slice(0, 300) : user.bio;
-          db.prepare('UPDATE users SET pseudo = ?, bio = ? WHERE id = ?').run(pseudo || user.pseudo, bio, user.id);
-          return sendJson(res, 200, formatUser(db.prepare('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?').get(user.id)));
+          await db.run('UPDATE users SET pseudo = ?, bio = ? WHERE id = ?', pseudo || user.pseudo, bio, user.id);
+          return sendJson(res, 200, formatUser(await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', user.id)));
         }
       }
 
       if (method === 'GET' && (match = path.match(/^\/api\/members\/(\d+)\/profile$/))) {
         const id = Number(match[1]);
-        const target = db.prepare('SELECT id, pseudo, bio, avatar_url, created_at FROM users WHERE id = ?').get(id);
+        const target = await db.get('SELECT id, pseudo, bio, avatar_url, created_at FROM users WHERE id = ?', id);
         if (!target) return sendJson(res, 404, { error: 'Member not found.' });
-        const followers = db.prepare('SELECT COUNT(*) AS c FROM follows WHERE following_id = ?').get(id)?.c || 0;
-        const following = db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').get(id)?.c || 0;
-        const quotes = db.prepare('SELECT COUNT(*) AS c FROM quote_cards WHERE user_id = ?').get(id)?.c || 0;
+        const followers = (await db.get('SELECT COUNT(*) AS c FROM follows WHERE following_id = ?', id))?.c || 0;
+        const following = (await db.get('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?', id))?.c || 0;
+        const quotes = (await db.get('SELECT COUNT(*) AS c FROM quote_cards WHERE user_id = ?', id))?.c || 0;
         return sendJson(res, 200, { ...target, avatarUrl: target.avatar_url, followers, following, quotes });
       }
 
@@ -810,14 +830,14 @@ export function createCommunityServer(db, options = {}) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const targetId = Number(match[1]);
         if (targetId !== user.id) {
-          db.prepare('INSERT OR IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)').run(user.id, targetId);
+          await db.run('INSERT OR IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)', user.id, targetId);
         }
         return sendJson(res, 200, { ok: true });
       }
 
       if (method === 'DELETE' && (match = path.match(/^\/api\/me\/following\/(\d+)$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
-        db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').run(user.id, Number(match[1]));
+        await db.run('DELETE FROM follows WHERE follower_id = ? AND following_id = ?', user.id, Number(match[1]));
         return sendJson(res, 200, { ok: true });
       }
 

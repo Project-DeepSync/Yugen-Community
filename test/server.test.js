@@ -4,7 +4,7 @@ import { openDatabase } from '../src/db.js';
 import { createCommunityServer } from '../src/server.js';
 
 async function withServer(fn) {
-  const db = openDatabase(':memory:');
+  const db = await openDatabase(':memory:');
   const server = createCommunityServer(db, {
     verifyGoogleIdToken: async (idToken) => {
       assert.equal(idToken, 'mock-google-id-token');
@@ -34,7 +34,7 @@ async function withServer(fn) {
     await fn(baseUrl);
   } finally {
     await new Promise((resolve) => server.close(resolve));
-    db.close();
+    await db.close();
   }
 }
 
