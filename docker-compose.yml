@@ -1,0 +1,21 @@
+services:
+  yugen-community:
+    build: .
+    ports:
+      - "8787:8787"
+    environment:
+      - PORT=8787
+      - DATABASE_PATH=/data/yugen-community.db
+      - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-}
+      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID:-}
+      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET:-}
+      - GITHUB_REDIRECT_URI=${GITHUB_REDIRECT_URI:-}
+    volumes:
+      - yugen_data:/data
+    restart: unless-stopped
+
+volumes:
+  yugen_data:

@@ -1,0 +1,15 @@
+{
+  "name": "yugen-community-server",
+  "version": "1.0.0",
+  "description": "Universal community backend for Yugen supporting all Anime, Manga, and Novel sources, comments, quote cards, social feed, reviews, and Google/GitHub/Email auth.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "Apache-2.0"
+}
