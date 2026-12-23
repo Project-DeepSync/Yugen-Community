@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: yugen-community
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: "node src/index.js"
+    envVars:
+      - key: PORT
+        value: 8787
+      - key: DATABASE_PATH
+        value: /data/yugen-community.db
+      - key: JWT_SECRET
+        generateValue: true
+    disk:
+      name: yugen-community-data
+      mountPath: /data
+      sizeGB: 1
