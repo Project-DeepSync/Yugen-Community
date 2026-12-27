@@ -1,3 +1,6 @@
+import { hostingPolicy, paused, saveMedia, mediaAllowance } from './hosting.js';
+import { gzipSync } from 'node:zlib';
+import { handleForum, notifyDiscussion, attachPolls, pollOptions } from './forum.js';
 import { createServer } from 'node:http';
 import { URL } from 'node:url';
 import {
@@ -13,10 +16,15 @@ import {
 } from './auth.js';
 
 function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
+  let body = Buffer.from(JSON.stringify(data));
+  const compress = res.compressFeed && status === 200 && body.length >= 1024;
+  if (compress) body = gzipSync(body, { level: 1 });
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
+    'Content-Length': body.length,
+    'Cache-Control': 'private, no-store',
+    'Vary': 'Accept-Encoding',
+    ...(compress ? { 'Content-Encoding': 'gzip' } : {}),
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, Idempotency-Key',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
@@ -79,7 +87,7 @@ async function getAuthUser(req, db) {
   return (await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', payload.sub)) || null;
 }
 
-async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKey, title, coverUrl, publicUrl }) {
+async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKey, title, coverUrl, publicUrl }, readOnly = false) {
   const mt = normalizeMediaType(mediaType);
   const src = String(source || 'yugen').trim().toLowerCase().slice(0, 80) || 'yugen';
   const wk = normalizeUrlPath(workKey || publicUrl || title || 'default');
@@ -88,6 +96,7 @@ async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKe
     mt, src, wk,
   );
   if (existing) {
+    if (readOnly) return existing;
     if ((title && !existing.title) || (coverUrl && !existing.cover_url)) {
       await db.run(
         "UPDATE works SET title = COALESCE(NULLIF(?, ''), title), cover_url = COALESCE(NULLIF(?, ''), cover_url) WHERE id = ?",
@@ -96,6 +105,7 @@ async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKe
     }
     return existing;
   }
+  if (readOnly) throw paused();
   const info = await db.run(
     'INSERT INTO works (media_type, source, work_key, canonical_key, title, cover_url, public_url) VALUES (?, ?, ?, ?, ?, ?, ?)',
     mt, src, wk, canonicalKey || '', title || '', coverUrl || '', publicUrl || '',
@@ -103,10 +113,11 @@ async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKe
   return db.get('SELECT * FROM works WHERE id = ?', info.lastInsertRowid);
 }
 
-async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, chapterNumber }) {
+async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, chapterNumber }, readOnly = false) {
   const ck = normalizeUrlPath(chapterKey || chapterTitle || 'default');
   const existing = await db.get('SELECT * FROM threads WHERE work_id = ? AND chapter_key = ?', workId, ck);
   if (existing) return existing;
+  if (readOnly) throw paused();
   const info = await db.run(
     'INSERT INTO threads (work_id, chapter_key, chapter_title, chapter_number) VALUES (?, ?, ?, ?)',
     workId, ck, chapterTitle || '', chapterNumber ?? null,
@@ -114,16 +125,17 @@ async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, cha
   return db.get('SELECT * FROM threads WHERE id = ?', info.lastInsertRowid);
 }
 
-async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20) {
+async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sort = 'new', blockIndex = null) {
   const [totalRow, topRows] = await Promise.all([
-    db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS NULL', threadId),
+    db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS ? AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)', threadId, blockIndex, viewerId || 0),
     db.all(
       `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
        FROM comments c
        LEFT JOIN users u ON u.id = c.user_id
-       WHERE c.thread_id = ? AND c.parent_id IS NULL AND c.block_index IS NULL
-       ORDER BY c.id DESC LIMIT ? OFFSET ?`,
-      threadId, size, page * size,
+       WHERE c.thread_id = ? AND c.parent_id IS NULL AND c.block_index IS ?
+         AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id = ?)
+       ORDER BY ${sort === 'top' ? '(SELECT COALESCE(SUM(value),0) FROM comment_votes WHERE comment_id = c.id) DESC,' : ''} c.id DESC LIMIT ? OFFSET ?`,
+      threadId, blockIndex, viewerId || 0, size, page * size,
     ),
   ]);
   const totalElements = totalRow?.c || 0;
@@ -132,12 +144,16 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20) {
   const topIds = topRows.map((r) => r.id);
   const topPlaceholders = topIds.map(() => '?').join(',');
   const replyRows = await db.all(
-    `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
-     FROM comments c
-     LEFT JOIN users u ON u.id = c.user_id
-     WHERE c.parent_id IN (${topPlaceholders})
+    `WITH RECURSIVE tree(id) AS (
+       SELECT id FROM comments WHERE parent_id IN (${topPlaceholders})
+       UNION SELECT c.id FROM comments c JOIN tree ON c.parent_id = tree.id
+     )
+     SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
+     FROM comments c LEFT JOIN users u ON u.id = c.user_id
+     WHERE c.id IN (SELECT id FROM tree)
+       AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id = ?)
      ORDER BY c.id ASC`,
-    ...topIds,
+    ...topIds, viewerId || 0,
   );
 
   const allIds = [...topIds, ...replyRows.map((r) => r.id)];
@@ -189,18 +205,11 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20) {
     replies: [],
   });
 
-  const repliesByParent = new Map();
-  for (const r of replyRows) {
-    const arr = repliesByParent.get(r.parent_id) || [];
-    arr.push(formatRow(r));
-    repliesByParent.set(r.parent_id, arr);
-  }
-
-  const content = topRows.map((row) => {
-    const item = formatRow(row);
-    item.replies = repliesByParent.get(row.id) || [];
-    return item;
-  });
+  const items = [...topRows, ...replyRows].map(formatRow);
+  await attachPolls(db, items, viewerId, 'chapter');
+  const byId = new Map(items.map((item) => [item.id, item]));
+  for (const item of items.slice(topRows.length)) byId.get(item.parentId)?.replies.push(item);
+  const content = items.slice(0, topRows.length);
 
   return { content, totalElements, page, size };
 }
@@ -266,6 +275,8 @@ function formatQuoteCard(row) {
 }
 
 export function createCommunityServer(db, options = {}) {
+  const policy = options.policy ?? hostingPolicy(process.env.YUGEN_HOSTING);
+  const allowDownload = mediaAllowance(policy);
   const oauthHandlers = {
     verifyGoogleIdToken: options.verifyGoogleIdToken || verifyGoogleIdToken,
     exchangeGoogleCode: options.exchangeGoogleCode || exchangeGoogleCode,
@@ -291,7 +302,14 @@ export function createCommunityServer(db, options = {}) {
       const url = new URL(req.url || '/', baseUrl);
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const method = req.method || 'GET';
-      const user = await getAuthUser(req, db);
+      const lookup = method === 'POST' && [
+        '/api/threads/resolve', '/api/sheets/lookup', '/api/editions/chapters', '/api/auth/login',
+      ].includes(path);
+      if (policy.readOnly && !lookup && (method !== 'GET' || path.startsWith('/api/auth/'))) throw paused();
+      // Compress lists only. Never compress login responses or tokens.
+      res.compressFeed = method === 'GET' && (path.startsWith('/api/forum/') || path.endsWith('/comments') || path === '/api/social/feed')
+        && (req.headers['accept-encoding'] || '').split(',').some(v => v.trim().toLowerCase() === 'gzip');
+      const user = path.startsWith('/api/media/') && method === 'GET' ? null : await getAuthUser(req, db);
 
       // Health & server info
       if (method === 'GET' && (path === '/health' || path === '/api/health' || path === '/api/info')) {
@@ -302,6 +320,7 @@ export function createCommunityServer(db, options = {}) {
           storage: process.env.TURSO_DATABASE_URL ? 'turso' : 'sqlite',
           mediaTypes: ['ANIME', 'MANGA', 'NOVEL'],
           universalSources: true,
+          readOnly: policy.readOnly,
           authProviders: {
             email: true,
             google: Boolean(process.env.GOOGLE_CLIENT_ID),
@@ -311,6 +330,15 @@ export function createCommunityServer(db, options = {}) {
       }
 
       // --- AUTH: EMAIL REGISTER & LOGIN ---
+      if (path.startsWith('/api/forum/')) {
+        return await handleForum({
+          db, method, url, formatQuoteCard,
+          user,
+          body: () => readJsonBody(req),
+          send: (status, data) => sendJson(res, status, data),
+        });
+      }
+
       if (method === 'POST' && path === '/api/auth/register') {
         const body = await readJsonBody(req);
         const email = String(body.email || '').trim().toLowerCase();
@@ -432,12 +460,12 @@ export function createCommunityServer(db, options = {}) {
           title: body.workTitle,
           coverUrl: body.coverUrl,
           publicUrl: body.publicUrl,
-        });
+        }, policy.readOnly);
         const thread = await resolveOrCreateThread(db, work.id, {
           chapterKey: body.chapterKey,
           chapterTitle: body.chapterTitle,
           chapterNumber: body.chapterNumber,
-        });
+        }, policy.readOnly);
         if (body.includeComments) {
           const commentsPage = await loadCommentsPage(db, thread.id, user?.id, 0, Math.min(50, Math.max(1, Number(body.size || 20))));
           return sendJson(res, 200, {
@@ -468,7 +496,7 @@ export function createCommunityServer(db, options = {}) {
           source: first.source || 'yugen',
           workKey: first.address || '/',
           title: first.title || '',
-        });
+        }, policy.readOnly);
         return sendJson(res, 200, [{ editionId: work.id, source: work.source, address: work.work_key }]);
       }
 
@@ -492,7 +520,7 @@ export function createCommunityServer(db, options = {}) {
         if (method === 'GET') {
           const page = Math.max(0, Number(url.searchParams.get('page') || 0));
           const size = Math.min(50, Math.max(1, Number(url.searchParams.get('size') || 20)));
-          return sendJson(res, 200, await loadCommentsPage(db, threadId, user?.id, page, size));
+          return sendJson(res, 200, await loadCommentsPage(db, threadId, user?.id, page, size, url.searchParams.get('sort')));
         }
         if (method === 'POST') {
           if (!user) return sendJson(res, 401, { error: 'Sign in to post a comment.' });
@@ -500,6 +528,11 @@ export function createCommunityServer(db, options = {}) {
           const text = String(body.body || '').trim();
           const imageUrl = String(body.imageUrl || '').trim();
           if (!text && !imageUrl) return sendJson(res, 400, { error: 'Comment cannot be empty.' });
+          const options = pollOptions(body.poll);
+          if (body.poll != null && !options) return sendJson(res, 400, { error: 'Provide 2–6 distinct options.' });
+          if (body.parentId != null && !await db.get('SELECT id FROM comments WHERE id=? AND thread_id=?', body.parentId, threadId)) {
+            return sendJson(res, 400, { error: 'Invalid parent comment.' });
+          }
           const info = await db.run(
             'INSERT INTO comments (thread_id, user_id, parent_id, block_index, timestamp_sec, page_number, body, image_url, spoiler) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
             threadId,
@@ -512,6 +545,9 @@ export function createCommunityServer(db, options = {}) {
             imageUrl,
             body.spoiler ? 1 : 0,
           );
+          if (options) await db.run('INSERT INTO polls (kind,target_id,options) VALUES (?,?,?)', 'chapter', info.lastInsertRowid, JSON.stringify(options));
+          const parent = body.parentId ? await db.get('SELECT user_id FROM comments WHERE id=?', body.parentId) : null;
+          await notifyDiscussion(db, user.id, 'chapter', threadId, text, parent?.user_id);
           const created = await db.get('SELECT * FROM comments WHERE id = ?', info.lastInsertRowid);
           return sendJson(res, 201, await hydrateComment(db, created, user.id));
         }
@@ -570,11 +606,7 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'GET' && (match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/passages\/(\d+)\/comments$/))) {
         const threadId = Number(match[1]);
         const block = Number(match[2]);
-        const rows = await db.all(
-          'SELECT * FROM comments WHERE thread_id = ? AND block_index = ? AND parent_id IS NULL ORDER BY id DESC',
-          threadId, block,
-        );
-        return sendJson(res, 200, { content: await Promise.all(rows.map((r) => hydrateComment(db, r, user?.id))) });
+        return sendJson(res, 200, await loadCommentsPage(db, threadId, user?.id, 0, 500, 'new', block));
       }
 
       if (method === 'POST' && (match = path.match(/^\/api\/(?:threads|chapters)\/(\d+)\/passages\/comments$/))) {
@@ -720,13 +752,11 @@ export function createCommunityServer(db, options = {}) {
         const cursor = Number(url.searchParams.get('cursor') || 0);
         const mediaParam = url.searchParams.get('mediaType');
         const mediaType = mediaParam ? normalizeMediaType(mediaParam) : null;
-        const rows = mediaType
-          ? (cursor > 0
-            ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND media_type = ? AND id < ? ORDER BY id DESC LIMIT ?', mediaType, cursor, limit)
-            : await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND media_type = ? ORDER BY id DESC LIMIT ?', mediaType, limit))
-          : (cursor > 0
-            ? await db.all('SELECT * FROM social_posts WHERE deleted = 0 AND id < ? ORDER BY id DESC LIMIT ?', cursor, limit)
-            : await db.all('SELECT * FROM social_posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?', limit));
+        const rows = await db.all(
+          `SELECT * FROM social_posts WHERE deleted=0 AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)
+           AND (? IS NULL OR media_type=?) AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
+          user?.id || 0, mediaType, mediaType, cursor, cursor, limit,
+        );
 
         const items = await Promise.all(rows.map(async (post) => {
           const author = await db.get('SELECT id, pseudo, avatar_url FROM users WHERE id = ?', post.user_id);
@@ -795,6 +825,7 @@ export function createCommunityServer(db, options = {}) {
           imageUrl,
           body.spoiler ? 1 : 0,
         );
+        await notifyDiscussion(db, user.id, 'social', info.lastInsertRowid, text);
         return sendJson(res, 201, { id: info.lastInsertRowid });
       }
 
@@ -808,7 +839,7 @@ export function createCommunityServer(db, options = {}) {
         const buf = Buffer.from(rawB64, 'base64');
         if (buf.length > 750 * 1024) return sendJson(res, 413, { error: 'Image too large (max 750KB).' });
         const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-        await db.run('INSERT INTO media (id, user_id, mime_type, data) VALUES (?, ?, ?, ?)', id, user.id, mimeType, buf);
+        await saveMedia(db, policy.media, id, user.id, mimeType, buf);
         return sendJson(res, 201, { id, url: `/api/media/${id}` });
       }
 
@@ -816,6 +847,10 @@ export function createCommunityServer(db, options = {}) {
         const mediaRow = await db.get('SELECT mime_type, data FROM media WHERE id = ?', match[1]);
         if (!mediaRow) return sendJson(res, 404, { error: 'Media not found.' });
         const buf = Buffer.from(mediaRow.data);
+        if (!allowDownload(buf.length)) {
+          res.setHeader('Retry-After', Math.ceil((86400000 - Date.now() % 86400000) / 1000));
+          return sendJson(res, 429, { error: 'Daily image download limit reached. Text is still available.' });
+        }
         res.writeHead(200, {
           'Content-Type': mediaRow.mime_type,
           'Content-Length': buf.length,
@@ -865,8 +900,8 @@ export function createCommunityServer(db, options = {}) {
         const postId = Number(match[1]);
         if (method === 'GET') {
           const rows = await db.all(
-            'SELECT r.*, u.pseudo, u.avatar_url FROM social_post_replies r JOIN users u ON u.id = r.user_id WHERE r.post_id = ? AND r.deleted = 0 ORDER BY r.id ASC',
-            postId,
+            'SELECT r.*, u.pseudo, u.avatar_url FROM social_post_replies r JOIN users u ON u.id = r.user_id WHERE r.post_id = ? AND r.deleted = 0 AND r.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?) ORDER BY r.id ASC',
+            postId, user?.id || 0,
           );
           return sendJson(res, 200, { items: rows });
         }
@@ -876,6 +911,8 @@ export function createCommunityServer(db, options = {}) {
           const text = String(body.body || '').trim();
           if (!text) return sendJson(res, 400, { error: 'Reply cannot be empty.' });
           const info = await db.run('INSERT INTO social_post_replies (post_id, user_id, body) VALUES (?, ?, ?)', postId, user.id, text);
+          const owner = await db.get('SELECT user_id FROM social_posts WHERE id=?', postId);
+          await notifyDiscussion(db, user.id, 'social', postId, text, owner?.user_id);
           return sendJson(res, 201, { id: info.lastInsertRowid, body: text, pseudo: user.pseudo });
         }
       }
@@ -885,8 +922,14 @@ export function createCommunityServer(db, options = {}) {
         const workId = Number(match[1]);
         if (method === 'GET') {
           const rows = await db.all(
-            'SELECT rv.*, u.pseudo, u.avatar_url FROM reviews rv JOIN users u ON u.id = rv.user_id WHERE rv.work_id = ? ORDER BY rv.id DESC',
-            workId,
+            `SELECT rv.*, u.pseudo, u.avatar_url,
+               (SELECT COALESCE(SUM(value),0) FROM review_votes WHERE item_id = rv.id) AS score,
+               (SELECT value FROM review_votes WHERE item_id = rv.id AND user_id = ?) AS my_vote,
+               (SELECT COUNT(*) FROM review_replies WHERE review_id = rv.id) AS reply_count
+             FROM reviews rv JOIN users u ON u.id = rv.user_id
+             WHERE rv.work_id = ? AND rv.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id = ?)
+             ORDER BY score DESC, rv.id DESC`,
+            user?.id || 0, workId, user?.id || 0,
           );
           return sendJson(res, 200, { items: rows });
         }
@@ -905,6 +948,8 @@ export function createCommunityServer(db, options = {}) {
               updated_at = datetime('now')`,
             workId, user.id, rating, String(body.title || ''), String(body.body || ''), body.spoiler ? 1 : 0,
           );
+          const review = await db.get('SELECT id FROM reviews WHERE work_id=? AND user_id=?', workId, user.id);
+          await notifyDiscussion(db, user.id, 'review', review.id, body.body);
           return sendJson(res, 200, { ok: true });
         }
       }

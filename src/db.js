@@ -1,3 +1,4 @@
+import { FORUM_SCHEMA } from './forum.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -291,11 +292,11 @@ function createSqliteAdapter(dbPath) {
 export async function openDatabase(dbPath = process.env.DATABASE_PATH || './data/yugen-community.db') {
   const tursoUrl = process.env.TURSO_DATABASE_URL;
   const tursoToken = process.env.TURSO_AUTH_TOKEN;
-  const db = tursoUrl && tursoToken
+  const db = dbPath !== ':memory:' && tursoUrl && tursoToken
     ? createTursoAdapter(tursoUrl, tursoToken)
     : createSqliteAdapter(dbPath);
 
-  for (const stmt of SCHEMA_STATEMENTS) {
+  for (const stmt of [...SCHEMA_STATEMENTS, ...FORUM_SCHEMA]) {
     await db.exec(stmt);
   }
   try {

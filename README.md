@@ -31,3 +31,13 @@ docker compose up -d --build
 cd community-server
 npm test
 ```
+
+## Free hosting safeguards
+
+The default YUGEN_HOSTING=free limits media to 256 MiB stored, 8 MiB of uploads per UTC day across all accounts and 2 MiB per account per UTC day. The existing 750 KiB limit per file remains. Existing images count toward storage. Uploads over budget return HTTP 429 without deleting anything. Text remains available.
+
+Direct image responses have an 80 MiB daily allowance per running server process. This counter resets at UTC midnight and on process restart. Cached images can still display. This does not meter JSON, headers, database traffic or other services. It is not a provider billing cap. For a zero-cost installation use free plans with paid overages disabled or no payment method, verify workspace-wide limits, and expect service interruptions if provider quotas run out.
+
+Set YUGEN_HOSTING=read-only before startup to pause content writes, registration and OAuth while retaining existing thread lookups, email login and reads. Normal startup schema initialization still runs. This switch is manual and requires an available database. YUGEN_HOSTING=standard removes the additional media quotas for independent hosts. Large forum and comment responses support gzip in all modes.
+
+Local tests use in-memory SQLite and never need Turso credentials.
