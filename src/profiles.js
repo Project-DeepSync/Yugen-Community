@@ -74,10 +74,15 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
   if (m[1]!=='messages') return fail(405,'Unsupported action.');
   const mine = await db.get('SELECT * FROM inbox WHERE owner=? AND peer=?',me,id);
   if (get) {
-    const items = await db.all('SELECT id,sender,body,created_at FROM direct_messages WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?) ORDER BY id DESC LIMIT 60 OFFSET ?',me,id,id,me,offset);
-    return ok({items:items.reverse(),state:mine?.state||'new',pseudo:target.pseudo});
+    const items = await db.all('SELECT id,sender,body,created_at,parent_id FROM direct_messages WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?) ORDER BY id DESC LIMIT 60 OFFSET ?',me,id,id,me,offset);
+    return ok({threadedMessages:true,items:items.reverse(),state:mine?.state||'new',pseudo:target.pseudo});
   }
   const data = await body();
+  if (method==='DELETE') {
+    if (!Number.isSafeInteger(data.messageId)) return fail(400,'Invalid message.');
+    const result = await db.run('DELETE FROM direct_messages WHERE id=? AND sender=? AND recipient=?',data.messageId,me,id);
+    return result.changes ? ok({ok:true}) : fail(403,'Only your own messages can be deleted.');
+  }
   if (method==='PATCH' && data.messageId !== undefined) {
     const value = typeof data.body === 'string' ? data.body.trim() : '';
     if (!Number.isSafeInteger(data.messageId) || !value || value.length>2000) return fail(400,'Invalid message.');
@@ -94,6 +99,10 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
   if (!text || text.length>2000) return fail(400,'Write 1–2000 characters.');
   if (prefs.messages===false) return fail(403,'Messages are disabled.');
   if (mine?.state==='request') return fail(403,'Accept the request first.');
+  const parent = data.parentId ?? null;
+  if (parent !== null && (!Number.isSafeInteger(parent) || !await db.get(
+    'SELECT 1 FROM direct_messages WHERE id=? AND ((sender=? AND recipient=?) OR (sender=? AND recipient=?))',
+    parent,me,id,id,me))) return fail(400,'Reply target unavailable.');
   const peer = await db.get('SELECT state FROM inbox WHERE owner=? AND peer=?',id,me);
   if (peer?.state==='request') return fail(403,'Wait for this member to accept.');
   const known = await db.get('SELECT 1 FROM follows WHERE follower_id=? AND following_id=?',id,me);
@@ -102,6 +111,6 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
     if (!reserved.changes) return fail(409,'Try again.');
   }
   await db.run("INSERT INTO inbox(owner,peer,state) VALUES(?,?,'accepted') ON CONFLICT(owner,peer) DO UPDATE SET state='accepted'",me,id);
-  await db.run('INSERT INTO direct_messages(sender,recipient,body) VALUES(?,?,?)',me,id,text);
+  await db.run('INSERT INTO direct_messages(sender,recipient,body,parent_id) VALUES(?,?,?,?)',me,id,text,parent);
   return ok({ok:true});
 }
