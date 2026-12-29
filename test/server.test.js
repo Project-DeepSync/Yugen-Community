@@ -125,6 +125,10 @@ test('resolves any anime, manga, or novel source and handles comments, quote car
       const list = await api(baseUrl, `/api/threads/${resolved.json.threadId}/comments`, { token });
       assert.equal(list.status, 200);
       assert.equal(list.json.totalElements, 1);
+      assert.equal(list.json.sourceRef.source, source);
+      assert.equal(list.json.sourceRef.mediaType, mediaType);
+      assert.equal(list.json.sourceRef.chapterKey, chapterKey);
+      assert.equal(list.json.sourceRef.workKey, workKey);
       assert.equal(list.json.content[0].body, `Great ${mediaType} episode/chapter!`);
       const comment = list.json.content[0];
       for (const reacted of [true, false]) {
@@ -137,6 +141,26 @@ test('resolves any anime, manga, or novel source and handles comments, quote car
       }
     }
 
+    const novel = { mediaType:'NOVEL', source:'test', workKey:'book', chapterKey:'chapter' };
+    const { threadId } = (await api(baseUrl, '/api/threads/resolve', {method:'POST', token, body:novel})).json;
+    const root = '/api/threads/' + threadId;
+    for (const blockIndex of [0, 4]) {
+      assert.equal((await api(baseUrl, root + '/passages/comments', {
+        method:'POST', token, body:{blockIndex,body:'Passage ' + blockIndex},
+      })).status, 201);
+    }
+    const chapter = (await api(baseUrl, root + '/comments', {token})).json;
+    assert.equal(chapter.totalElements, 2);
+    assert.deepEqual(chapter.content.map(c=>c.blockIndex), [4,0]);
+    const first = (await api(baseUrl, root + '/passages/0/comments', {token})).json;
+    assert.deepEqual(first.content.map(c=>c.blockIndex), [0]);
+    const counts = (await api(baseUrl, '/api/threads/resolve', {method:'POST', token, body:novel})).json;
+    assert.equal(counts.commentCount, 2);
+    const indicators = await api(baseUrl, '/api/threads/paragraph-counts', {method:'POST', token, body:novel});
+    assert.deepEqual(indicators.json.items, [{blockIndex:0,count:1},{blockIndex:4,count:1}]);
+    const other = await api(baseUrl, '/api/threads/paragraph-counts', {method:'POST', token, body:{...novel, chapterKey:'missing'}});
+    assert.deepEqual(other.json.items, []);
+
     // Quote card + social feed
     const quote = await api(baseUrl, '/api/quotes', {
       method: 'POST',
@@ -147,12 +171,22 @@ test('resolves any anime, manga, or novel source and handles comments, quote car
         chapterTitle: 'Chapter 1',
         template: 'MIDNIGHT',
         backdrop: 'AURORA',
+        blurRadius: 12.5, fontFamily: 'SANS', textAlign: 'RIGHT', italic: true, signature: '',
         shareToFeed: true,
         caption: 'Favorite line!',
       },
     });
     assert.equal(quote.status, 201);
     assert.equal(quote.json.template, 'MIDNIGHT');
+    assert.equal(quote.json.blurRadius, 12.5);
+    assert.equal(quote.json.signature, '');
+    const gallery = await api(baseUrl, '/api/me/quotes', { token });
+    assert.deepEqual(gallery.json.items[0], quote.json);
+    const profileCard = await api(baseUrl, '/api/forum/profile/members/' + quote.json.userId, { token });
+    const published = profileCard.json.quotes[0];
+    for (const key of ['template','backdrop','blurRadius','fontFamily','textAlign','italic','signature']) {
+      assert.equal(published[key], quote.json[key]);
+    }
 
     const feed = await api(baseUrl, '/api/social/feed', { token });
     assert.equal(feed.status, 200);
@@ -234,6 +268,10 @@ test('unified feed, nested chapter replies, review votes and replies', async () 
     await call(`threads/${threadId}/comments`, 'POST', { body: 'three', parentId: two.id });
     assert.equal((await call(`threads/${threadId}/comments?sort=top`)).content[0].replies[0].replies[0].body, 'three');
     const f = await call('forum/feed');
+    assert.equal(f.items[0].comment_id, one.id);
+    assert.equal(f.items[0].body, 'one');
+    assert.equal(f.items[0].timestamp_sec, 5);
+    assert.equal(f.items[0].replies, 3);
     const workId = f.items[0].work_id;
     await call(`works/${workId}/reviews`, 'PUT', { rating: 4, title: 'Good' });
     const review = (await call(`works/${workId}/reviews`)).items[0];
@@ -243,6 +281,13 @@ test('unified feed, nested chapter replies, review votes and replies', async () 
     const feed = (await call('forum/feed?mediaType=ANIME&sort=top')).items;
     assert.deepEqual(feed.map((i) => i.kind).sort(), ['chapter', 'review', 'social']);
     assert.equal(feed[0].kind, 'review');
+    for (const body of ['second', 'third', 'fourth']) {
+      await call(`threads/${threadId}/comments`, 'POST', { body });
+    }
+    const ranked = (await call(`threads/${threadId}/comments?sort=top`)).content;
+    assert.deepEqual(ranked.map(c => c.arrivalRank), [undefined, 3, 2, 1]);
+    assert.equal(ranked[3].replies[0].arrivalRank, undefined);
+    assert.equal((await call(`threads/${threadId}/comments?page=1&size=2`)).content[0].arrivalRank, 2);
   });
 });
 
@@ -389,6 +434,10 @@ test('read-only mode keeps existing threads accessible and rejects new content',
     });
     const before = await resolve('one');
     assert.equal(before.status, 200);
+    const replies = await api(base, `/api/threads/${before.json.threadId}/comments`);
+    assert.equal(replies.json.sourceRef.source, 'test');
+    assert.equal(replies.json.sourceRef.workKey, 'book');
+    assert.equal(replies.json.sourceRef.chapterKey, 'one');
     Object.assign(policy, hostingPolicy('read-only'));
     assert.equal((await api(base, '/api/info')).json.readOnly, true);
     assert.deepEqual(await resolve('one'), before);
@@ -407,4 +456,74 @@ test('image delivery resets at midnight UTC and standard mode has no quota', () 
   assert.equal(allow(1, 86399999), false);
   assert.ok(allow(1, 86400000));
   assert.ok(mediaAllowance(hostingPolicy('standard'))(policy.media.downloads + 1));
+});
+
+test('member profile, follow alerts, message requests and blocking', async () => {
+  await withServer(async base => {
+    const join = async pseudo => (await api(base,'/api/auth/register',{method:'POST',body:{pseudo,email:pseudo+'@example.invalid',password:'test-password'}})).json.token;
+    const a = await join('alpha'), b = await join('beta'), c = await join('gamma');
+    const call = (path,token=a,method='GET',body={}) => api(base,'/api/forum/'+path,{token,method,body:method==='GET'?undefined:body});
+    const id = (await call('profile/people?q=beta')).json.items[0].id;
+    assert.equal((await call('profile/messages/'+id,a,'POST',{body:'hello'})).status,200);
+    assert.equal((await call('profile/messages/'+id,a,'POST',{body:'again'})).status,403);
+    const peer = (await call('profile/inbox',b)).json.items[0];
+    assert.equal(peer.state,'request');
+    assert.equal((await call('profile/messages/'+peer.id,b,'PATCH',{state:'accepted'})).status,200);
+    assert.equal((await call('profile/messages/'+id,c)).json.items.length,0);
+    const photo = await api(base,'/api/message-media/upload',{method:'POST',token:a,body:{dataBase64:'YWJj',mimeType:'image/png'}});
+    assert.equal(photo.status,201);
+    const url=photo.json.url;
+    const view = token => fetch(base+url,{headers:{Authorization:'Bearer '+token}});
+    assert.equal((await view(a)).status,200);
+    assert.equal((await view(b)).status,404);
+    assert.equal((await fetch(base+url.replace('message-media','media'))).status,404);
+    assert.equal((await call('profile/messages/'+id,a,'POST',{body:'![GIF]('+url+')'})).status,200);
+    assert.equal((await view(b)).status,200);
+    assert.equal((await view(c)).status,404);
+    assert.equal((await fetch(base+url)).status,401);
+    for (let i=0;i<2;i++) assert.equal((await call('profile/following/'+id,a,'PUT')).status,200);
+    assert.equal((await call('notifications',b)).json.items.length,1);
+    assert.equal((await call('notifications',b)).json.items[0].event,'follow');
+    const member = (await call('profile/members/'+id)).json;
+    assert.equal(member.followers,1);
+    assert.equal(member.email,undefined);
+    assert.equal(member.comments,undefined);
+    assert.equal((await call('profile/showcase',b,'PUT',{comments:true})).status,200);
+    assert.deepEqual((await call('profile/members/'+id)).json.comments,[]);
+    assert.equal((await call('blocks/'+id,a,'PUT')).status,200);
+    assert.equal((await call('profile/members/'+peer.id,b)).status,404);
+    assert.equal((await call('profile/messages/'+id,a,'POST',{body:'blocked'})).status,404);
+    assert.equal((await view(b)).status,404);
+    assert.equal((await call('profile/following/'+id,a,'PUT')).status,404);
+  });
+});
+
+test('showcase privacy, four media types, follow filtering and empty mention query', async () => {
+  await withServer(async base => {
+    const call = async (path,token,body,method=body?'POST':'GET') => {
+      const res = await api(base,'/api/'+path,{token,method,body});
+      assert.ok(res.status<300, path+' '+res.status);
+      return res.json;
+    };
+    const join = name => call('auth/register',null,{pseudo:name,email:name+'@example.invalid',password:'test-password'});
+    const a=await join('readerA'), b=await join('readerB');
+    const shelf=['Anime','Novel','Manga','TV & Movies'].map(mode=>({mode,title:mode}));
+    const path='forum/profile/members/'+b.user.id;
+    await call('forum/profile/showcase',b.token,{favorites:shelf,shelf},'PUT');
+    const visitor=await call(path,a.token);
+    assert.equal(visitor.options.favorites.length,3);
+    assert.equal(visitor.options.shelf,undefined);
+    assert.equal(visitor.stats,undefined);
+    assert.deepEqual((await call(path,b.token)).options.shelf.map(x=>x.mode),shelf.map(x=>x.mode));
+    await call('forum/profile/showcase',b.token,{library:true,shelf},'PUT');
+    assert.equal((await call(path,a.token)).options.shelf.length,4);
+    assert.equal((await call('forum/mentions?q=',a.token)).items[0].id,b.user.id);
+    const {id}=await call('forum/communities',b.token,{slug:'club'});
+    await call('forum/posts',b.token,{title:'A new discussion',communityId:id});
+    assert.equal((await call('forum/feed?filter=following',a.token)).items.length,0);
+    await call('forum/profile/following/'+b.user.id,a.token,{},'PUT');
+    assert.equal((await call('forum/feed?filter=following',a.token)).items.length,1);
+    await call('forum/profile/following/'+b.user.id,a.token,undefined,'DELETE');
+    assert.equal((await call('forum/feed?filter=following',a.token)).items.length,0);
+  });
 });

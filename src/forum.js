@@ -3,7 +3,9 @@ const now = "TEXT NOT NULL DEFAULT (datetime('now'))";
 const uid = 'INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE';
 const link = (name, a, b, extra = '') => `CREATE TABLE IF NOT EXISTS ${name} (${a} INTEGER NOT NULL, ${b} INTEGER NOT NULL, ${extra} PRIMARY KEY (${a}, ${b}))`;
 
+import { profileSchema, profileRoutes } from './profiles.js';
 export const FORUM_SCHEMA = [
+  ...profileSchema,
   `CREATE TABLE IF NOT EXISTS community_preferences (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, replies INTEGER NOT NULL DEFAULT 1, mentions INTEGER NOT NULL DEFAULT 1, discoverable INTEGER NOT NULL DEFAULT 1)`,
   `CREATE TABLE IF NOT EXISTS community_alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id ${uid}, actor_id ${uid}, kind TEXT NOT NULL, target_id INTEGER NOT NULL, event TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, created_at ${now})`,
   'CREATE INDEX IF NOT EXISTS social_reply_counts ON social_post_replies(post_id,deleted)',
@@ -85,6 +87,7 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
   const offset = Math.max(0, Number(q.get('offset')) || 0);
   const fail = (status, error) => send(status, { error });
   if (method !== 'GET' && !user) return fail(401, 'Sign in to continue.');
+  if (path.startsWith('/profile/')) return profileRoutes({db,method,path:path.slice(8),user,send,body,url,formatQuoteCard});
   const input = method === 'GET' || method === 'DELETE' ? {} : await body();
   const member = (cid) => db.get('SELECT * FROM forum_members WHERE community_id=? AND user_id=?', cid, me);
   const isMod = async (cid) => user?.role === 'admin' || !!(await member(cid))?.mod;
@@ -147,6 +150,13 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
     const where = [], params = [];
     const add = (sql, ...p) => { where.push(sql); params.push(...p); };
     const filter = q.get('filter');
+    if (filter === 'following') {
+      if (!me) return fail(401,'Sign in first.');
+      add('feed.user_id IN (SELECT following_id FROM follows WHERE follower_id=?)',me);
+    }
+    if (q.get('author')) {
+      add("feed.user_id=? AND kind IN ('post','social','review') AND NOT EXISTS(SELECT 1 FROM forum_blocks WHERE user_id=feed.user_id AND blocked_id=?)",Number(q.get('author')),me);
+    }
     if (filter === 'posts') add("kind IN ('post','social')");
     if (filter === 'chapters') add("kind='chapter'");
     if (filter === 'reviews') add("kind='review'");
@@ -170,7 +180,7 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
         (SELECT COALESCE(SUM(v.value),0) FROM comment_votes v JOIN comments x ON x.id=v.comment_id WHERE x.thread_id=t.id AND x.deleted=0),
         (SELECT COUNT(*) FROM comments WHERE thread_id=t.id AND deleted=0), l.created_at, l.timestamp_sec, l.page_number, l.block_index, l.id
       FROM threads t JOIN works w ON w.id=t.work_id
-      JOIN comments l ON l.id=(SELECT MAX(id) FROM comments WHERE thread_id=t.id AND deleted=0 AND user_id ${visible})
+      JOIN comments l ON l.id=(SELECT MAX(id) FROM comments WHERE thread_id=t.id AND parent_id IS NULL AND deleted=0 AND user_id ${visible})
       UNION ALL
       SELECT 'review', r.id, r.user_id, r.title, r.body, w.id, w.title, w.media_type, NULL, r.rating, r.spoiler,
         ${score('post', 'r').replace('forum_post', 'review')}, (SELECT COUNT(*) FROM review_replies WHERE review_id=r.id), r.created_at, NULL, NULL, NULL, NULL
@@ -350,6 +360,7 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
     return row ? send(200, row) : fail(404, 'User not found.');
   }
   if ((m = path.match(/^\/blocks\/(\d+)$/)) && (method === 'PUT' || method === 'DELETE')) {
+    if (method === 'PUT') await db.run('DELETE FROM follows WHERE (follower_id=? AND following_id=?) OR (following_id=? AND follower_id=?)',me,m[1],me,m[1]);
     await db.run(method === 'PUT' ? 'INSERT OR IGNORE INTO forum_blocks (user_id,blocked_id) VALUES (?,?)' : 'DELETE FROM forum_blocks WHERE user_id=? AND blocked_id=?', me, m[1]);
     return send(200, { ok: true });
   }
@@ -380,8 +391,8 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
   if (path === '/mentions' && method === 'GET') {
     if (!user) return fail(401, 'Sign in first.');
     const term = text(q.get('q'), 40);
-    if (!term) return send(200, { items: [] });
-    const items = await db.all(`SELECT u.id,u.pseudo FROM users u LEFT JOIN community_preferences p ON p.user_id=u.id
+
+    const items = await db.all(`SELECT u.id,u.pseudo,u.avatar_url FROM users u LEFT JOIN community_preferences p ON p.user_id=u.id
       WHERE u.id<>? AND COALESCE(p.discoverable,1)=1 AND instr(lower(u.pseudo),lower(?))>0
       AND NOT EXISTS (SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=u.id) OR (user_id=u.id AND blocked_id=?))
       ORDER BY u.pseudo LIMIT 12`, me, term, me, me);
@@ -393,7 +404,7 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
       await db.run('UPDATE forum_notifications SET seen=1 WHERE user_id=?', me);
       await db.run('UPDATE community_alerts SET seen=1 WHERE user_id=?', me);
     }
-    return send(200, { items: await db.all(`SELECT n.*,u.pseudo FROM (
+    return send(200, { items: await db.all(`SELECT n.*,u.pseudo,u.avatar_url FROM (
       SELECT id,actor_id,'post' AS kind,post_id AS target_id,'reply' AS event,seen,created_at FROM forum_notifications WHERE user_id=?
       UNION ALL SELECT id,actor_id,kind,target_id,event,seen,created_at FROM community_alerts WHERE user_id=?
     ) n JOIN users u ON u.id=n.actor_id WHERE n.actor_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)

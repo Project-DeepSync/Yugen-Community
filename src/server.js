@@ -126,20 +126,25 @@ async function resolveOrCreateThread(db, workId, { chapterKey, chapterTitle, cha
 }
 
 async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sort = 'new', blockIndex = null) {
-  const [totalRow, topRows] = await Promise.all([
-    db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND block_index IS ? AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)', threadId, blockIndex, viewerId || 0),
+  const [sourceRef, totalRow, topRows, earliest] = await Promise.all([
+    db.get(`SELECT w.source, w.work_key AS workKey, w.title AS workTitle, w.media_type AS mediaType,
+                   t.chapter_key AS chapterKey, t.chapter_title AS chapterTitle
+            FROM threads t JOIN works w ON w.id=t.work_id WHERE t.id=?`, threadId),
+    db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND (? IS NULL OR block_index = ?) AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)', threadId, blockIndex, blockIndex, viewerId || 0),
     db.all(
       `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
        FROM comments c
        LEFT JOIN users u ON u.id = c.user_id
-       WHERE c.thread_id = ? AND c.parent_id IS NULL AND c.block_index IS ?
+       WHERE c.thread_id = ? AND c.parent_id IS NULL AND (? IS NULL OR c.block_index = ?)
          AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id = ?)
        ORDER BY ${sort === 'top' ? '(SELECT COALESCE(SUM(value),0) FROM comment_votes WHERE comment_id = c.id) DESC,' : ''} c.id DESC LIMIT ? OFFSET ?`,
-      threadId, blockIndex, viewerId || 0, size, page * size,
+      threadId, blockIndex, blockIndex, viewerId || 0, size, page * size,
     ),
+    // Keep original places stable across sorting, pagination, blocks and deletions.
+    db.all('SELECT id FROM comments WHERE thread_id = ? AND parent_id IS NULL AND (? IS NULL OR block_index = ?) ORDER BY id LIMIT 3', threadId, blockIndex, blockIndex),
   ]);
   const totalElements = totalRow?.c || 0;
-  if (topRows.length === 0) return { content: [], totalElements, page, size };
+  if (topRows.length === 0) return { content: [], totalElements, page, size, sourceRef };
 
   const topIds = topRows.map((r) => r.id);
   const topPlaceholders = topIds.map(() => '?').join(',');
@@ -206,12 +211,16 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sor
   });
 
   const items = [...topRows, ...replyRows].map(formatRow);
+  for (const item of items.slice(0, topRows.length)) {
+    const place = earliest.findIndex(row => row.id === item.id);
+    if (!item.deleted && place >= 0) item.arrivalRank = place + 1;
+  }
   await attachPolls(db, items, viewerId, 'chapter');
   const byId = new Map(items.map((item) => [item.id, item]));
   for (const item of items.slice(topRows.length)) byId.get(item.parentId)?.replies.push(item);
   const content = items.slice(0, topRows.length);
 
-  return { content, totalElements, page, size };
+  return { content, totalElements, page, size, sourceRef };
 }
 
 async function hydrateComment(db, row, viewerId) {
@@ -251,6 +260,8 @@ async function hydrateComment(db, row, viewerId) {
   };
 }
 
+const quoteBlur = value => Math.max(0, Math.min(25, Number(value) || 0));
+
 function formatQuoteCard(row) {
   return {
     id: row.id,
@@ -265,6 +276,7 @@ function formatQuoteCard(row) {
     quotedText: row.quoted_text,
     template: row.template,
     backdrop: row.backdrop,
+    blurRadius: quoteBlur(row.blur_radius),
     fontFamily: row.font_family,
     textAlign: row.text_align,
     italic: Boolean(row.italic),
@@ -450,6 +462,22 @@ export function createCommunityServer(db, options = {}) {
       }
 
       // --- UNIVERSAL THREAD RESOLUTION ---
+      if (method === 'POST' && path === '/api/threads/paragraph-counts') {
+        const body = await readJsonBody(req);
+        if (!body.workKey || !body.chapterKey) return sendJson(res, 400, { error: 'Missing chapter.' });
+        const rows = await db.all(
+          `SELECT c.block_index AS blockIndex, COUNT(*) AS count
+           FROM works w JOIN threads t ON t.work_id=w.id JOIN comments c ON c.thread_id=t.id
+           WHERE w.media_type='NOVEL' AND w.source=? AND w.work_key=? AND t.chapter_key=?
+             AND c.parent_id IS NULL AND c.block_index IS NOT NULL
+             AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)
+           GROUP BY c.block_index ORDER BY c.block_index`,
+          String(body.source || 'novel').trim().toLowerCase().slice(0,80),
+          normalizeUrlPath(body.workKey), normalizeUrlPath(body.chapterKey), user?.id || 0,
+        );
+        return sendJson(res, 200, { items: rows });
+      }
+
       if (method === 'POST' && path === '/api/threads/resolve') {
         const body = await readJsonBody(req);
         const work = await resolveOrCreateWork(db, {
@@ -477,7 +505,7 @@ export function createCommunityServer(db, options = {}) {
             comments: commentsPage,
           });
         }
-        const count = (await db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND block_index IS NULL', thread.id))?.c || 0;
+        const count = (await db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)', thread.id, user?.id || 0))?.c || 0;
         return sendJson(res, 200, {
           workId: work.id,
           threadId: thread.id,
@@ -677,8 +705,8 @@ export function createCommunityServer(db, options = {}) {
         const info = await db.run(
           `INSERT INTO quote_cards (
             user_id, work_id, media_type, source, work_title, author_name, chapter_title, cover_url,
-            quoted_text, template, backdrop, font_family, text_align, italic, signature, spoiler
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            quoted_text, template, backdrop, font_family, text_align, italic, signature, spoiler, blur_radius
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           user.id,
           workId,
           normalizeMediaType(body.mediaType || 'NOVEL'),
@@ -693,8 +721,9 @@ export function createCommunityServer(db, options = {}) {
           String(body.fontFamily || 'SERIF'),
           String(body.textAlign || 'LEFT'),
           body.italic ? 1 : 0,
-          String(body.signature || user.pseudo || ''),
+          String(body.signature ?? user.pseudo ?? ''),
           body.spoiler ? 1 : 0,
+          quoteBlur(body.blurRadius),
         );
         const card = await db.get('SELECT * FROM quote_cards WHERE id = ?', info.lastInsertRowid);
         if (body.shareToFeed) {
@@ -716,6 +745,7 @@ export function createCommunityServer(db, options = {}) {
           `UPDATE quote_cards SET
             template = COALESCE(?, template),
             backdrop = COALESCE(?, backdrop),
+            blur_radius = COALESCE(?, blur_radius),
             font_family = COALESCE(?, font_family),
             text_align = COALESCE(?, text_align),
             italic = COALESCE(?, italic),
@@ -723,6 +753,7 @@ export function createCommunityServer(db, options = {}) {
           WHERE id = ?`,
           body.template ?? null,
           body.backdrop ?? null,
+          body.blurRadius == null ? null : quoteBlur(body.blurRadius),
           body.fontFamily ?? null,
           body.textAlign ?? null,
           body.italic === undefined ? null : (body.italic ? 1 : 0),
@@ -830,7 +861,8 @@ export function createCommunityServer(db, options = {}) {
       }
 
       // --- MEDIA UPLOAD & SERVE ---
-      if (method === 'POST' && path === '/api/media/upload') {
+      if (method === 'POST' && (path === '/api/media/upload' || path === '/api/message-media/upload')) {
+        const privateUpload = path === '/api/message-media/upload';
         if (!user) return sendJson(res, 401, { error: 'Sign in to upload images.' });
         const body = await readJsonBody(req);
         const rawB64 = String(body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
@@ -838,12 +870,23 @@ export function createCommunityServer(db, options = {}) {
         if (!rawB64 || !mimeType.startsWith('image/')) return sendJson(res, 400, { error: 'Valid image is required.' });
         const buf = Buffer.from(rawB64, 'base64');
         if (buf.length > 750 * 1024) return sendJson(res, 413, { error: 'Image too large (max 750KB).' });
-        const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        if (privateUpload && !/^image\/(png|jpeg|webp|gif)$/.test(mimeType)) return sendJson(res, 400, {error:'Unsupported image.'});
+        const id = (privateUpload ? 'dm_' : '') + `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
         await saveMedia(db, policy.media, id, user.id, mimeType, buf);
-        return sendJson(res, 201, { id, url: `/api/media/${id}` });
+        return sendJson(res, 201, { id, url: `/api/${privateUpload ? "message-media" : "media"}/${id}` });
       }
 
-      if (method === 'GET' && (match = path.match(/^\/api\/media\/([a-zA-Z0-9_-]+)$/))) {
+      if (method === 'GET' && (match = path.match(/^\/api\/(?:message-media|media)\/([a-zA-Z0-9_-]+)$/))) {
+        const privateImage = match[1].startsWith('dm_');
+        if (privateImage !== path.startsWith('/api/message-media/')) return sendJson(res,404,{error:'Not found.'});
+        if (privateImage) {
+          if (!user) return sendJson(res,401,{error:'Sign in.'});
+          const allowed = await db.get(`SELECT 1 FROM media m WHERE m.id=? AND (m.user_id=? OR EXISTS (
+            SELECT 1 FROM direct_messages d WHERE d.sender=m.user_id AND d.recipient=? AND substr(d.body,-length(?))=?
+            AND NOT EXISTS (SELECT 1 FROM forum_blocks WHERE (user_id=d.sender AND blocked_id=d.recipient) OR (user_id=d.recipient AND blocked_id=d.sender))
+          ))`, match[1],user.id,user.id,'![GIF]('+path+')','![GIF]('+path+')');
+          if (!allowed) return sendJson(res,404,{error:'Not found.'});
+        }
         const mediaRow = await db.get('SELECT mime_type, data FROM media WHERE id = ?', match[1]);
         if (!mediaRow) return sendJson(res, 404, { error: 'Media not found.' });
         const buf = Buffer.from(mediaRow.data);
@@ -854,7 +897,7 @@ export function createCommunityServer(db, options = {}) {
         res.writeHead(200, {
           'Content-Type': mediaRow.mime_type,
           'Content-Length': buf.length,
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Cache-Control': privateImage ? 'private, no-store' : 'public, max-age=31536000, immutable',
           'Access-Control-Allow-Origin': '*',
         });
         return res.end(buf);
@@ -1001,6 +1044,7 @@ export function createCommunityServer(db, options = {}) {
 
       if (method === 'GET' && (match = path.match(/^\/api\/members\/(\d+)\/profile$/))) {
         const id = Number(match[1]);
+        if (user && await db.get('SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)',user.id,id,id,user.id)) return sendJson(res,404,{error:'Member unavailable.'});
         const target = await db.get('SELECT id, pseudo, bio, avatar_url, created_at FROM users WHERE id = ?', id);
         if (!target) return sendJson(res, 404, { error: 'Member not found.' });
         const followers = (await db.get('SELECT COUNT(*) AS c FROM follows WHERE following_id = ?', id))?.c || 0;
@@ -1012,6 +1056,7 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'PUT' && (match = path.match(/^\/api\/me\/following\/(\d+)$/))) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const targetId = Number(match[1]);
+        if (await db.get('SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)',user.id,targetId,targetId,user.id)) return sendJson(res,404,{error:'Member unavailable.'});
         if (targetId !== user.id) {
           await db.run('INSERT OR IGNORE INTO follows (follower_id, following_id) VALUES (?, ?)', user.id, targetId);
         }

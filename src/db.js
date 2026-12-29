@@ -299,6 +299,10 @@ export async function openDatabase(dbPath = process.env.DATABASE_PATH || './data
   for (const stmt of [...SCHEMA_STATEMENTS, ...FORUM_SCHEMA]) {
     await db.exec(stmt);
   }
+  const quoteColumns = await db.all('PRAGMA table_info(quote_cards)');
+  if (!quoteColumns.some(column => column.name === 'blur_radius')) {
+    await db.exec('ALTER TABLE quote_cards ADD COLUMN blur_radius REAL NOT NULL DEFAULT 0');
+  }
   try {
     await db.exec("ALTER TABLE social_posts ADD COLUMN media_type TEXT NOT NULL DEFAULT 'NOVEL'");
   } catch {
