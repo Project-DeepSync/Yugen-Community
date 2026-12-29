@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { openDatabase } from '../src/db.js';
 import { createCommunityServer } from '../src/server.js';
 
-async function withServer(fn, policy = hostingPolicy()) {
+async function withServer(fn, policy = hostingPolicy(), githubId = "gh-456") {
   const db = await openDatabase(':memory:');
   const server = createCommunityServer(db, {
     policy,
@@ -22,7 +22,7 @@ async function withServer(fn, policy = hostingPolicy()) {
       assert.equal(accessToken, 'mock-github-token');
       return {
         provider: 'github',
-        providerUserId: 'gh-456',
+        providerUserId: githubId,
         email: 'gh.user@example.com',
         pseudo: 'GitHubReader',
         avatarUrl: 'https://example.com/gh.png',
@@ -526,4 +526,48 @@ test('showcase privacy, four media types, follow filtering and empty mention que
     await call('forum/profile/following/'+b.user.id,a.token,undefined,'DELETE');
     assert.equal((await call('forum/feed?filter=following',a.token)).items.length,0);
   });
+});
+
+test('only verified owner moderates; post and message edits stay author-only', async () => {
+  await withServer(async base => {
+    const call = (path,token,body,method=body?'POST':'GET') => api(base,'/api/'+path,{token,body,method});
+    const owner = (await call('auth/github',null,{accessToken:'mock-github-token'})).json;
+    const reader = (await call('auth/register',null,{email:'viktor-test@example.org',pseudo:'Viktor',password:'test-password'})).json;
+    const a=owner.token,b=reader.token;
+    assert.equal((await call('forum/admin',b)).status,403);
+    assert.equal((await call('forum/admin/settings',b,{paused:true},'PUT')).status,403);
+    assert.equal((await call('users/me',a)).json.role,'admin');
+    assert.equal((await call('forum/profile/members/'+owner.user.id,a)).json.canAdmin,true);
+    assert.equal((await call('forum/profile/members/'+owner.user.id,b)).json.canAdmin,false);
+    assert.equal((await call('forum/edit/posts/1',null)).status,404);
+    assert.equal((await call('forum/profile/members/'+owner.user.id,b)).json.role,'admin');
+    const cid=(await call('forum/communities',a,{slug:'edit_test'})).json.id;
+    const post=(await call('forum/posts',b,{communityId:cid,title:'Oops',body:'typo'})).json.id;
+    const path='forum/edit/posts/'+post;
+    assert.equal((await call(path,a,{title:'changed'},'PATCH')).status,403);
+    assert.equal((await call(path,b,{title:'Correct',body:'fixed'},'PATCH')).status,200);
+    assert.equal((await call(path,b)).json.title,'Correct');
+    const comment=(await call('forum/posts/'+post+'/comments',b,{body:'original'})).json.id;
+    assert.equal((await call('forum/edit/comments/'+comment,b,{body:'edit'},'PATCH')).status,200);
+    await call('forum/posts/'+post+'/report',a,{reason:'test'});
+    const panel=await call('forum/admin',a);
+    assert.equal(panel.json.reports.length,1);
+    assert.equal(panel.json.reports[0].author,'Viktor');
+    assert.equal(panel.json.reports[0].preview,'Correct · fixed');
+    assert.equal((await call('forum/communities/'+cid+'/bans/'+reader.user.id,a,{banned:true},'PUT')).status,200);
+    assert.equal((await call(path,b,{title:'banned'},'PATCH')).status,403);
+    assert.equal((await call('forum/communities/'+cid+'/bans/'+reader.user.id,a,{banned:false},'PUT')).status,200);
+    const report='forum/admin/reports/forum/'+panel.json.reports[0].id;
+    assert.equal((await call(report,b,null,'DELETE')).status,403);
+    assert.equal((await call(report,a,null,'DELETE')).status,200);
+    await call('forum/admin/settings',a,{paused:true},'PUT');
+    assert.equal((await call('forum/posts',b,{communityId:cid,title:'paused'})).status,403);
+    const toReader='forum/profile/messages/'+reader.user.id;
+    const toOwner='forum/profile/messages/'+owner.user.id;
+    await call(toReader,a,{body:'typo'});
+    const messageId=(await call(toReader,a)).json.items[0].id;
+    assert.equal((await call(toOwner,b,{messageId,body:'forged'},'PATCH')).status,403);
+    assert.equal((await call(toReader,a,{messageId,body:'fixed'},'PATCH')).status,200);
+    assert.equal((await call(toOwner,b)).json.items[0].body,'fixed');
+  },hostingPolicy(),'135054158');
 });

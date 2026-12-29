@@ -3,9 +3,11 @@ const now = "TEXT NOT NULL DEFAULT (datetime('now'))";
 const uid = 'INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE';
 const link = (name, a, b, extra = '') => `CREATE TABLE IF NOT EXISTS ${name} (${a} INTEGER NOT NULL, ${b} INTEGER NOT NULL, ${extra} PRIMARY KEY (${a}, ${b}))`;
 
+import { editContent, adminRoutes, publicRole } from './moderation.js';
 import { profileSchema, profileRoutes } from './profiles.js';
 export const FORUM_SCHEMA = [
   ...profileSchema,
+  'CREATE TABLE IF NOT EXISTS forum_settings(id INTEGER PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0)',
   `CREATE TABLE IF NOT EXISTS community_preferences (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, replies INTEGER NOT NULL DEFAULT 1, mentions INTEGER NOT NULL DEFAULT 1, discoverable INTEGER NOT NULL DEFAULT 1)`,
   `CREATE TABLE IF NOT EXISTS community_alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id ${uid}, actor_id ${uid}, kind TEXT NOT NULL, target_id INTEGER NOT NULL, event TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, created_at ${now})`,
   'CREATE INDEX IF NOT EXISTS social_reply_counts ON social_post_replies(post_id,deleted)',
@@ -89,12 +91,18 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
   if (method !== 'GET' && !user) return fail(401, 'Sign in to continue.');
   if (path.startsWith('/profile/')) return profileRoutes({db,method,path:path.slice(8),user,send,body,url,formatQuoteCard});
   const input = method === 'GET' || method === 'DELETE' ? {} : await body();
+  if (path === '/admin' || path.startsWith('/admin/')) return adminRoutes(db,path,method,input,user,send);
+  const edit = path.match(/^\/edit\/([a-z-]+)\/(\d+)$/);
+  if (edit && ['GET','PATCH'].includes(method)) return editContent(db,edit[1],edit[2],me,method,input,send);
+  if (method === 'POST' && (path === '/posts' || /^\/posts\/\d+\/comments$/.test(path)) &&
+      user.role !== 'admin' && (await db.get('SELECT paused FROM forum_settings WHERE id=1'))?.paused)
+    return fail(403,'Forum posting is temporarily paused.');
   const member = (cid) => db.get('SELECT * FROM forum_members WHERE community_id=? AND user_id=?', cid, me);
   const isMod = async (cid) => user?.role === 'admin' || !!(await member(cid))?.mod;
   const getPost = (id) => db.get('SELECT * FROM forum_posts WHERE id=? AND deleted=0', id);
 
   const listPosts = async (where, params, order) => {
-    const items = await db.all(`SELECT p.*, c.slug, u.pseudo, u.avatar_url, ${score('post', 'p')} AS score,
+    const items = await db.all(`SELECT p.*, c.slug, ${publicRole}, u.pseudo, u.avatar_url, ${score('post', 'p')} AS score,
       (SELECT value FROM forum_post_votes WHERE item_id=p.id AND user_id=?) AS my_vote,
       EXISTS(SELECT 1 FROM forum_saves WHERE post_id=p.id AND user_id=?) AS saved,
       (SELECT COUNT(*) FROM forum_comments WHERE post_id=p.id AND deleted=0) AS comment_count
@@ -186,7 +194,7 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
         ${score('post', 'r').replace('forum_post', 'review')}, (SELECT COUNT(*) FROM review_replies WHERE review_id=r.id), r.created_at, NULL, NULL, NULL, NULL
       FROM reviews r JOIN works w ON w.id=r.work_id WHERE r.user_id ${visible}
     )
-    SELECT feed.*, u.pseudo, u.avatar_url,
+    SELECT feed.*, ${publicRole}, u.pseudo, u.avatar_url,
       CASE kind WHEN 'post' THEN (SELECT image_url FROM forum_posts WHERE id=feed.id) WHEN 'social' THEN (SELECT image_url FROM social_posts WHERE id=feed.id) END AS image_url,
       CASE kind WHEN 'post' THEN (SELECT value FROM forum_post_votes WHERE item_id=feed.id AND user_id=?) WHEN 'social' THEN (SELECT value FROM social_post_votes WHERE post_id=feed.id AND user_id=?) WHEN 'review' THEN (SELECT value FROM review_votes WHERE item_id=feed.id AND user_id=?) END AS my_vote,
       (kind='post' AND EXISTS(SELECT 1 FROM forum_saves WHERE post_id=feed.id AND user_id=?)) AS saved
@@ -315,13 +323,14 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
       return send(200, { saved: method === 'PUT' });
     }
     if (action === '/report' && method === 'POST') {
+      if (input.commentId && !(await db.get('SELECT 1 FROM forum_comments WHERE id=? AND post_id=? AND deleted=0',input.commentId,post.id))) return fail(400,'Invalid comment.');
       const reason = text(input.reason, 500);
       if (!reason) return fail(400, 'Give a reason.');
       await db.run('INSERT INTO forum_reports (community_id,post_id,comment_id,user_id,reason) VALUES (?,?,?,?,?)', post.community_id, post.id, Number(input.commentId) || null, me, reason);
       return send(201, { ok: true });
     }
     if (action === '/comments' && method === 'GET') {
-      const rows = await db.all(`SELECT c.*, u.pseudo, u.avatar_url, ${score('comment', 'c')} AS score,
+      const rows = await db.all(`SELECT c.*, ${publicRole}, u.pseudo, u.avatar_url, ${score('comment', 'c')} AS score,
         (SELECT value FROM forum_comment_votes WHERE item_id=c.id AND user_id=?) AS my_vote
         FROM forum_comments c JOIN users u ON u.id=c.user_id
         WHERE c.post_id=? AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?) ORDER BY score DESC, c.id`, me, post.id, me);

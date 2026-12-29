@@ -2,8 +2,9 @@ import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 
 const TOKEN_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
 
+const localSecret = randomBytes(32);
 function secretKey() {
-  return process.env.JWT_SECRET || 'yugen-community-dev-secret-change-in-production';
+  return process.env.JWT_SECRET || localSecret;
 }
 
 export function hashPassword(password) {
@@ -29,11 +30,11 @@ function base64UrlDecode(input) {
   return Buffer.from(input, 'base64url').toString('utf8');
 }
 
-export function signToken(user) {
+export function signToken(user, githubId) {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const now = Math.floor(Date.now() / 1000);
   const payload = base64UrlEncode(JSON.stringify({
-    sub: user.id,
+    sub: user.id, githubId,
     pseudo: user.pseudo,
     role: user.role || 'member',
     iat: now,

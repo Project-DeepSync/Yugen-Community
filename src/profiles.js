@@ -1,3 +1,4 @@
+import { publicRole } from './moderation.js';
 const blocked = (db,a,b) => db.get('SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)',a,b,b,a);
 export const profileSchema = [
   'CREATE TABLE IF NOT EXISTS profile_options (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL)',
@@ -47,7 +48,7 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
   const m = path.match(/^\/(members|following|messages)\/(\d+)$/);
   if (!m) return fail(404,'Not found.');
   const id = Number(m[2]);
-  const target = await db.get('SELECT id,pseudo,bio,avatar_url,created_at FROM users WHERE id=?',id);
+  const target = await db.get(`SELECT id,pseudo,bio,avatar_url,created_at,${publicRole} FROM users u WHERE id=?`,id);
   if (!target || await blocked(db,me,id)) return fail(404,'Member unavailable.');
   const prefs = await options(db,id);
   if (m[1]==='members' && get) {
@@ -56,7 +57,7 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
     const comments = me===id || prefs.comments ? await db.all('SELECT c.id,c.post_id,c.body,c.created_at FROM forum_comments c JOIN forum_posts p ON p.id=c.post_id WHERE c.user_id=? AND c.deleted=0 AND p.deleted=0 AND p.spoiler=0 AND p.nsfw=0 ORDER BY c.id DESC LIMIT 30',id) : undefined;
     const stats = me===id || prefs.stats ? await db.get('SELECT (SELECT COUNT(*) FROM forum_comments WHERE user_id=? AND deleted=0) comments,(SELECT COUNT(*) FROM reviews WHERE user_id=?) reviews',id,id) : undefined;
     if (me!==id && !prefs.library) delete prefs.shelf;
-    return ok({...target,...counts,options:prefs,comments,stats,quotes:quotes.map(q => ({...formatQuoteCard(q),work_title:q.work_title,quoted_text:q.quoted_text})),self:me===id});
+    return ok({...target,...counts,canAdmin:me===id && user.role==="admin",options:prefs,comments,stats,quotes:quotes.map(q => ({...formatQuoteCard(q),work_title:q.work_title,quoted_text:q.quoted_text})),self:me===id});
   }
   if (id===me) return fail(400,'Choose another member.');
   if (m[1]==='following') {
@@ -77,6 +78,12 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
     return ok({items:items.reverse(),state:mine?.state||'new',pseudo:target.pseudo});
   }
   const data = await body();
+  if (method==='PATCH' && data.messageId !== undefined) {
+    const value = typeof data.body === 'string' ? data.body.trim() : '';
+    if (!Number.isSafeInteger(data.messageId) || !value || value.length>2000) return fail(400,'Invalid message.');
+    const result = await db.run('UPDATE direct_messages SET body=? WHERE id=? AND sender=? AND recipient=?',value,data.messageId,me,id);
+    return result.changes ? ok({ok:true}) : fail(403,'Only your own messages can be edited.');
+  }
   if (method==='PATCH' && mine) {
     if (data.state==='accepted' || (data.state==='archived' && mine.state!=='request')) await db.run('UPDATE inbox SET state=? WHERE owner=? AND peer=?',data.state,me,id);
     if (Number.isSafeInteger(data.read)) await db.run('UPDATE inbox SET last_read=max(last_read,?) WHERE owner=? AND peer=?',data.read,me,id);

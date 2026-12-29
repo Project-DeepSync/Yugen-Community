@@ -1,3 +1,4 @@
+import { owner, publicRole } from './moderation.js';
 import { hostingPolicy, paused, saveMedia, mediaAllowance } from './hosting.js';
 import { gzipSync } from 'node:zlib';
 import { handleForum, notifyDiscussion, attachPolls, pollOptions } from './forum.js';
@@ -84,7 +85,11 @@ async function getAuthUser(req, db) {
   if (!auth.startsWith('Bearer ')) return null;
   const payload = verifyToken(auth.slice(7).trim());
   if (!payload?.sub) return null;
-  return (await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', payload.sub)) || null;
+  const user = await db.get('SELECT id, email, pseudo, bio, avatar_url, role FROM users WHERE id = ?', payload.sub);
+  if (user && owner && payload.githubId === owner && await db.get(
+    "SELECT 1 FROM oauth_accounts WHERE provider='github' AND provider_user_id=? AND user_id=?",owner,user.id
+  )) user.role = 'admin';
+  return user || null;
 }
 
 async function resolveOrCreateWork(db, { mediaType, source, workKey, canonicalKey, title, coverUrl, publicUrl }, readOnly = false) {
@@ -132,7 +137,7 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sor
             FROM threads t JOIN works w ON w.id=t.work_id WHERE t.id=?`, threadId),
     db.get('SELECT COUNT(*) AS c FROM comments WHERE thread_id = ? AND parent_id IS NULL AND (? IS NULL OR block_index = ?) AND user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id=?)', threadId, blockIndex, blockIndex, viewerId || 0),
     db.all(
-      `SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
+      `SELECT c.*, ${publicRole}, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
        FROM comments c
        LEFT JOIN users u ON u.id = c.user_id
        WHERE c.thread_id = ? AND c.parent_id IS NULL AND (? IS NULL OR c.block_index = ?)
@@ -153,7 +158,7 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sor
        SELECT id FROM comments WHERE parent_id IN (${topPlaceholders})
        UNION SELECT c.id FROM comments c JOIN tree ON c.parent_id = tree.id
      )
-     SELECT c.*, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
+     SELECT c.*, ${publicRole}, u.pseudo AS author_pseudo, u.avatar_url AS author_avatar
      FROM comments c LEFT JOIN users u ON u.id = c.user_id
      WHERE c.id IN (SELECT id FROM tree)
        AND c.user_id NOT IN (SELECT blocked_id FROM forum_blocks WHERE user_id = ?)
@@ -192,6 +197,7 @@ async function loadCommentsPage(db, threadId, viewerId, page = 0, size = 20, sor
     id: row.id,
     threadId: row.thread_id,
     userId: row.user_id,
+    role: row.role,
     pseudo: row.author_pseudo || 'Reader',
     avatarUrl: row.author_avatar || '',
     parentId: row.parent_id,
@@ -425,13 +431,15 @@ export function createCommunityServer(db, options = {}) {
           ? await oauthHandlers.verifyGitHubAccessToken(body.accessToken)
           : await oauthHandlers.exchangeGitHubCode(body.code, body.redirectUri || `${baseUrl}/api/auth/github/callback`);
         const account = await upsertOAuthUser(db, profile);
-        return sendJson(res, 200, { token: signToken(account), pseudo: account.pseudo, user: formatUser(account) });
+        const githubId = profile.provider === 'github' ? String(profile.providerUserId) : undefined;
+        return sendJson(res, 200, { token: signToken(account, githubId), pseudo: account.pseudo, user: formatUser(account) });
       }
 
       if (method === 'GET' && path === '/api/auth/github/start') {
         const clientId = process.env.GITHUB_CLIENT_ID;
         if (!clientId) return sendJson(res, 501, { error: 'GitHub OAuth is not configured on this server.' });
         const appRedirect = url.searchParams.get('app_redirect') || 'yugen://auth/callback';
+        if (appRedirect !== 'yugen://auth/callback') return sendJson(res, 400, { error: 'Invalid app redirect.' });
         const callbackUrl = process.env.GITHUB_REDIRECT_URI || `${baseUrl}/api/auth/github/callback`;
         const authUrl = new URL('https://github.com/login/oauth/authorize');
         authUrl.searchParams.set('client_id', clientId);
@@ -444,11 +452,12 @@ export function createCommunityServer(db, options = {}) {
       if (method === 'GET' && path === '/api/auth/github/callback') {
         const code = url.searchParams.get('code');
         const appRedirect = url.searchParams.get('state') || 'yugen://auth/callback';
+        if (appRedirect !== 'yugen://auth/callback') return sendJson(res, 400, { error: 'Invalid app redirect.' });
         if (!code) return sendJson(res, 400, { error: 'Missing GitHub OAuth code.' });
         const callbackUrl = process.env.GITHUB_REDIRECT_URI || `${baseUrl}/api/auth/github/callback`;
         const profile = await oauthHandlers.exchangeGitHubCode(code, callbackUrl);
         const account = await upsertOAuthUser(db, profile);
-        const token = signToken(account);
+        const token = signToken(account, profile.provider === 'github' ? String(profile.providerUserId) : undefined);
         const target = new URL(appRedirect);
         target.searchParams.set('token', token);
         target.searchParams.set('pseudo', account.pseudo);
@@ -585,8 +594,8 @@ export function createCommunityServer(db, options = {}) {
         if (!user) return sendJson(res, 401, { error: 'Authentication required.' });
         const commentId = Number(match[1]);
         const existing = await db.get('SELECT * FROM comments WHERE id = ?', commentId);
-        if (!existing) return sendJson(res, 404, { error: 'Comment not found.' });
-        if (existing.user_id !== user.id) return sendJson(res, 403, { error: 'Not allowed.' });
+        if (!existing || existing.deleted) return sendJson(res, 404, { error: 'Comment not found.' });
+        if (existing.user_id !== user.id && !(method === 'DELETE' && user.role === 'admin')) return sendJson(res, 403, { error: 'Not allowed.' });
         if (method === 'PATCH') {
           const body = await readJsonBody(req);
           const text = String(body.body || '').trim();
