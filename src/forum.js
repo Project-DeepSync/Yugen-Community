@@ -68,9 +68,10 @@ export async function notifyDiscussion(db, actor, kind, target, message, replyTo
   const tags = [...new Set(String(message).match(/(?:^|\s)@[\p{L}\p{N}_.-]+(?:#\d+)?/gu) || [])].slice(0, 10);
   for (const tag of tags) {
     const [handle, id] = tag.trim().slice(1).split('#');
-    const users = await db.all(`SELECT u.id,u.pseudo FROM users u LEFT JOIN community_preferences p ON p.user_id=u.id
-      WHERE COALESCE(p.discoverable,1)=1 AND (${id ? 'u.id=?' : 'u.pseudo=? COLLATE NOCASE'}) LIMIT 2`, id || handle);
-    if (users.length !== 1 || users[0].pseudo.replace(/[^\p{L}\p{N}_.-]/gu, '_').toLowerCase() !== handle.toLowerCase()) continue;
+    const users = await db.all(`SELECT u.id,u.pseudo,h.username FROM users u LEFT JOIN profile_identity h ON h.user_id=u.id LEFT JOIN community_preferences p ON p.user_id=u.id
+      WHERE COALESCE(p.discoverable,1)=1 AND (${id ? 'u.id=?' : 'h.username=? OR u.pseudo=? COLLATE NOCASE'}) ORDER BY CASE WHEN h.username=? THEN 0 ELSE 1 END LIMIT 2`, ...(id ? [id,handle] : [handle,handle,handle]));
+    if (!users.length) continue;
+    if (users[0].username !== handle.toLowerCase() && (users.length !== 1 || users[0].pseudo.replace(/[^\p{L}\p{N}_.-]/gu, '_').toLowerCase() !== handle.toLowerCase())) continue;
     recipients.set(users[0].id, 'mention');
   }
   for (const [recipient, event] of recipients) {
@@ -401,10 +402,10 @@ export async function handleForum({ db, method, url, user, body, send, formatQuo
     if (!user) return fail(401, 'Sign in first.');
     const term = text(q.get('q'), 40);
 
-    const items = await db.all(`SELECT u.id,u.pseudo,u.avatar_url FROM users u LEFT JOIN community_preferences p ON p.user_id=u.id
-      WHERE u.id<>? AND COALESCE(p.discoverable,1)=1 AND instr(lower(u.pseudo),lower(?))>0
+    const items = await db.all(`SELECT u.id,u.pseudo,h.username,u.avatar_url FROM users u LEFT JOIN profile_identity h ON h.user_id=u.id LEFT JOIN community_preferences p ON p.user_id=u.id
+      WHERE u.id<>? AND COALESCE(p.discoverable,1)=1 AND (instr(lower(u.pseudo),lower(?))>0 OR instr(h.username,lower(?))>0)
       AND NOT EXISTS (SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=u.id) OR (user_id=u.id AND blocked_id=?))
-      ORDER BY u.pseudo LIMIT 12`, me, term, me, me);
+      ORDER BY u.pseudo LIMIT 12`, me, term, term, me, me);
     return send(200, { items });
   }
   if (path === '/notifications') {

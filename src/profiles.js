@@ -1,6 +1,7 @@
 import { publicRole } from './moderation.js';
 const blocked = (db,a,b) => db.get('SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)',a,b,b,a);
 export const profileSchema = [
+  'CREATE TABLE IF NOT EXISTS profile_identity (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, username TEXT COLLATE NOCASE UNIQUE, pronouns TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS profile_options (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS inbox (owner INTEGER REFERENCES users(id) ON DELETE CASCADE, peer INTEGER REFERENCES users(id) ON DELETE CASCADE, state TEXT NOT NULL, last_read INTEGER DEFAULT 0, PRIMARY KEY(owner,peer))',
   "CREATE TABLE IF NOT EXISTS direct_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, recipient INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, body TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')))",
@@ -15,6 +16,24 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
   const query = url.searchParams;
   const offset = Math.max(0,parseInt(query.get('offset')) || 0);
   if (!me) return fail(401,'Sign in first.');
+  if (path === '/identity' && get) {
+    return ok(await db.get('SELECT username,pronouns FROM profile_identity WHERE user_id=?',me) || {username:null,pronouns:''});
+  }
+  if (path === '/identity' && method === 'PUT') {
+    const input = await body();
+    if (typeof input?.username !== 'string' || typeof input?.pronouns !== 'string') return fail(400,'Provide both fields or leave them blank.');
+    const username = input.username.trim().replace(/^@/,'').toLowerCase() || null;
+    const pronouns = input.pronouns.trim();
+    if (username && !/^[a-z0-9_]{3,24}$/.test(username)) return fail(400,'Use 3–24 letters (a–z), numbers or underscores.');
+    if (pronouns.length > 32 || /[\p{Cc}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]/u.test(pronouns)) return fail(400,'Use one line of up to 32 characters for pronouns.');
+    try {
+      await db.run('INSERT INTO profile_identity(user_id,username,pronouns) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,pronouns=excluded.pronouns',me,username,pronouns);
+    } catch (err) {
+      if (/UNIQUE constraint failed: profile_identity.username/i.test(err.message)) return fail(409,'Username already taken.');
+      throw err;
+    }
+    return ok({username,pronouns});
+  }
   if (path === '/showcase' && method === 'PUT') {
     const input = await body();
     const banner = String(input.banner || '');
@@ -38,7 +57,7 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
     const filter = type==='followers' ? 'AND u.id IN (SELECT follower_id FROM follows WHERE following_id=?)'
       : type==='following' ? 'AND u.id IN (SELECT following_id FROM follows WHERE follower_id=?)'
       : 'AND u.id<>?';
-    const rows = await db.all('SELECT u.id,u.pseudo,u.avatar_url,u.bio, EXISTS(SELECT 1 FROM follows WHERE follower_id=? AND following_id=u.id) AS followed, EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND following_id=?) AS followsMe FROM users u LEFT JOIN community_preferences p ON p.user_id=u.id WHERE COALESCE(p.discoverable,1)=1 AND instr(lower(u.pseudo),lower(?))>0 AND NOT EXISTS(SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=u.id) OR (blocked_id=? AND user_id=u.id)) '+filter+(type==='suggested'?' AND NOT EXISTS(SELECT 1 FROM follows WHERE follower_id=? AND following_id=u.id)':'')+' ORDER BY followsMe DESC,u.id DESC LIMIT 30 OFFSET ?',me,me,term,me,me,...(type==='suggested'?[me,me]:[id]),offset);
+    const rows = await db.all('SELECT u.id,u.pseudo,h.username,u.avatar_url,u.bio, EXISTS(SELECT 1 FROM follows WHERE follower_id=? AND following_id=u.id) AS followed, EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND following_id=?) AS followsMe FROM users u LEFT JOIN profile_identity h ON h.user_id=u.id LEFT JOIN community_preferences p ON p.user_id=u.id WHERE COALESCE(p.discoverable,1)=1 AND (instr(lower(u.pseudo),lower(?))>0 OR instr(h.username,lower(?))>0) AND NOT EXISTS(SELECT 1 FROM forum_blocks WHERE (user_id=? AND blocked_id=u.id) OR (blocked_id=? AND user_id=u.id)) '+filter+(type==='suggested'?' AND NOT EXISTS(SELECT 1 FROM follows WHERE follower_id=? AND following_id=u.id)':'')+' ORDER BY followsMe DESC,u.id DESC LIMIT 30 OFFSET ?',me,me,term,term.replace(/^@/, ""),me,me,...(type==='suggested'?[me,me]:[id]),offset);
     return ok({items:rows});
   }
   if (path === '/inbox' && get) {
@@ -48,7 +67,7 @@ export async function profileRoutes({db,method,path,user,send,body,url,formatQuo
   const m = path.match(/^\/(members|following|messages)\/(\d+)$/);
   if (!m) return fail(404,'Not found.');
   const id = Number(m[2]);
-  const target = await db.get(`SELECT id,pseudo,bio,avatar_url,created_at,${publicRole} FROM users u WHERE id=?`,id);
+  const target = await db.get(`SELECT u.id,pseudo,bio,avatar_url,created_at,h.username,h.pronouns,${publicRole} FROM users u LEFT JOIN profile_identity h ON h.user_id=u.id WHERE u.id=?`,id);
   if (!target || await blocked(db,me,id)) return fail(404,'Member unavailable.');
   const prefs = await options(db,id);
   if (m[1]==='members' && get) {

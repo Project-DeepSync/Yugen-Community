@@ -584,3 +584,26 @@ test('only verified owner moderates; post and message edits stay author-only', a
     assert.equal((await call(toOwner,b)).json.items[0].body,'fixed');
   },hostingPolicy(),'135054158');
 });
+
+test('unique public handles and optional pronouns belong only to the signed-in member', async () => {
+  await withServer(async base => {
+    const register = async pseudo => (await api(base,'/api/auth/register',{method:'POST',body:{email:pseudo+'@example.com',pseudo,password:'testing123'}})).json;
+    const a=await register('Alice'), b=await register('Bob');
+    const call=(path,token=a.token,body)=>api(base,'/api/forum/'+path,{token,method:body?'PUT':'GET',body});
+    const identity='profile/identity';
+    assert.equal((await call(identity,null)).status,401);
+    assert.equal((await call(identity,a.token,{username:'bad name',pronouns:''})).status,400);
+    assert.equal((await call(identity,a.token,{username:'good',pronouns:'a\nb'})).status,400);
+    const saved=await call(identity,a.token,{username:'@Sky_01',pronouns:'she/her',user_id:b.user.id});
+    assert.deepEqual(saved.json,{username:'sky_01',pronouns:'she/her'});
+    assert.equal((await call(identity,b.token,{username:'SKY_01',pronouns:''})).status,409);
+    assert.equal((await call(identity,b.token)).json.username,null);
+    const profile=(await call('profile/members/'+a.user.id,b.token)).json;
+    assert.equal(profile.username,'sky_01');
+    assert.equal(profile.pronouns,'she/her');
+    assert.equal((await call('profile/people?q=@SKY',b.token)).json.items[0].id,a.user.id);
+    assert.equal((await call('mentions?q=sky',b.token)).json.items[0].username,'sky_01');
+    assert.equal((await call(identity,a.token,{username:'',pronouns:''})).status,200);
+    assert.equal((await call(identity)).json.username,null);
+  });
+});

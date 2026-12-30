@@ -338,6 +338,7 @@ export function createCommunityServer(db, options = {}) {
           storage: process.env.TURSO_DATABASE_URL ? 'turso' : 'sqlite',
           mediaTypes: ['ANIME', 'MANGA', 'NOVEL'],
           universalSources: true,
+          profileIdentity: true,
           readOnly: policy.readOnly,
           authProviders: {
             email: true,
